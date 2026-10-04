@@ -662,7 +662,7 @@ async def cmd_tasks(message: types.Message):
 # ОБРАБОТЧИКИ CALLBACK КНОПОК
 # ============================================================================
 
-# 1) РАСКРЫТЬ ТАСКУ ПОЛНОСТЬЮ
+# 1) НАЖАТИЕ НА НАЗВАНИЕ / ОПИСАНИЕ ЗАДАЧИ
 @dp.callback_query(F.data.startswith("view:"))
 async def callback_view_task(callback: types.CallbackQuery):
     task_id = int(callback.data.split(":")[1])
@@ -672,10 +672,12 @@ async def callback_view_task(callback: types.CallbackQuery):
         await callback.answer("Задача не найдена!", show_alert=True)
         return
 
-    text = format_task_short_info(task)
     await callback.answer()
-    keyboard = make_task_detail_keyboard(task_id)
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    text = format_task_short_info(task)
+    done_btn = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}")]]
+    )
+    await callback.message.answer(text, reply_markup=done_btn, parse_mode="Markdown")
 
 
 # 2) УДАЛИТЬ ТАСКУ
@@ -718,14 +720,19 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
         )
         return
 
-    await callback.answer(f"👤 Ответственный: {new_who}")
+    await callback.answer(f"👤 Назначен {new_who}")
 
-    tasks = db_get_all_tasks(callback.message.chat.id)
-    keyboard = make_tasks_keyboard(tasks)
-    try:
-        await callback.message.edit_text("📋 **Задачи:**", reply_markup=keyboard, parse_mode="Markdown")
-    except Exception:
-        pass
+    task = db_get_task(task_id)
+    text = (
+        f"🔄 **Исполнитель обновлен!**\n\n"
+        f"📌 **Задача:** {task['text']}\n"
+        f"👤 **Исполнитель:** {new_who}\n"
+        f"⏰ **В следующий раз:** {format_dt(task['remind_at'])}"
+    )
+    done_btn = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}")]]
+    )
+    await callback.message.answer(text, reply_markup=done_btn, parse_mode="Markdown")
 
 
 # СМЕНА В ПОДРОБНОМ ВИДЕ
