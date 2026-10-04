@@ -374,6 +374,66 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
         btn_text = rem_kb.inline_keyboard[0][0].text
         self.assertEqual(btn_text, "👤 Сдвинуть исполнителей")
 
+    def test_parse_monthly_periodicity(self):
+        # 1. каждый месяц 1 числа в 12:00
+        raw1 = "Подать показания счетчиков каждый месяц 20 числа в 10:00 @alex"
+        text1, desc1, who1, rule1, run1 = bot.parse_task_command_input(raw1, self.now)
+        self.assertEqual(text1, "Подать показания счетчиков")
+        self.assertEqual(who1, "@alex")
+        self.assertEqual(rule1, "monthly:20:10:00")
+        self.assertEqual(run1.day, 20)
+        self.assertEqual(run1.month, 10)
+        self.assertEqual(run1.hour, 10)
+
+        # 2. 1 числа каждого месяца в 12:00 (так как 4 октября, 1-е число уже прошло -> 1 ноября)
+        raw2 = "Оплатить интернет 1 числа каждого месяца в 12:00 @ivan"
+        text2, desc2, who2, rule2, run2 = bot.parse_task_command_input(raw2, self.now)
+        self.assertEqual(text2, "Оплатить интернет")
+        self.assertEqual(rule2, "monthly:1:12:00")
+        self.assertEqual(run2.day, 1)
+        self.assertEqual(run2.month, 11)
+
+        # 3. каждое 1 число в 11:00
+        raw3 = "Генеральная уборка каждое 1 число в 11:00"
+        text3, desc3, who3, rule3, run3 = bot.parse_task_command_input(raw3, self.now)
+        self.assertEqual(text3, "Генеральная уборка")
+        self.assertEqual(rule3, "monthly:1:11:00")
+        self.assertEqual(run3.day, 1)
+        self.assertEqual(run3.month, 11)
+
+        # 4. каждый месяц в 14:00 (по умолчанию 1-е число)
+        raw4 = "Проверка оборудования каждый месяц в 14:00"
+        text4, desc4, who4, rule4, run4 = bot.parse_task_command_input(raw4, self.now)
+        self.assertEqual(text4, "Проверка оборудования")
+        self.assertEqual(rule4, "monthly:1:14:00")
+        self.assertEqual(run4.day, 1)
+        self.assertEqual(run4.month, 11)
+
+    def test_format_and_calc_monthly_next_run(self):
+        desc = bot.format_rule_desc("monthly:15:10:00")
+        self.assertEqual(desc, "каждый месяц 15-го числа в 10:00")
+
+        # Следующий запуск от 4 октября 2026:
+        next_run = bot.calc_next_run("monthly:15:10:00", self.now)
+        self.assertEqual(next_run.year, 2026)
+        self.assertEqual(next_run.month, 11)
+        self.assertEqual(next_run.day, 15)
+        self.assertEqual(next_run.hour, 10)
+
+        # Переход с 31 января на февраль (ограничение до 28 дней):
+        jan31 = datetime(2027, 1, 31, 12, 0, tzinfo=bot.BOT_TZ)
+        feb_run = bot.calc_next_run("monthly:31:12:00", jan31)
+        self.assertEqual(feb_run.year, 2027)
+        self.assertEqual(feb_run.month, 2)
+        self.assertEqual(feb_run.day, 28)
+
+        # Переход с декабря на следующий год:
+        dec15 = datetime(2026, 12, 15, 12, 0, tzinfo=bot.BOT_TZ)
+        jan_run = bot.calc_next_run("monthly:1:12:00", dec15)
+        self.assertEqual(jan_run.year, 2027)
+        self.assertEqual(jan_run.month, 1)
+        self.assertEqual(jan_run.day, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

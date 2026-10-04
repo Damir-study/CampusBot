@@ -6,6 +6,7 @@ Telegram Task & Reminder Bot for Groups
 
 import argparse
 import asyncio
+import calendar
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import logging
@@ -471,11 +472,31 @@ def format_rule_desc(rule: str) -> str:
         return f"{day_name} в {int(parts[2]):02d}:{int(parts[3]):02d}"
     elif kind == "daily":
         return f"каждый день в {int(parts[1]):02d}:{int(parts[2]):02d}"
+    elif kind == "monthly":
+        day = int(parts[1])
+        hh = int(parts[2])
+        mm = int(parts[3])
+        return f"каждый месяц {day}-го числа в {hh:02d}:{mm:02d}"
     elif kind == "every_days":
         return f"каждые {parts[1]} дн. в {int(parts[2]):02d}:{int(parts[3]):02d}"
     elif kind == "every_hours":
         return f"каждые {parts[1]} ч."
     return rule
+
+
+def calc_monthly_candidate(day: int, hh: int, mm: int, now: datetime) -> datetime:
+    year = now.year
+    month = now.month
+    max_days = calendar.monthrange(year, month)[1]
+    actual_day = min(day, max_days)
+    candidate = now.replace(year=year, month=month, day=actual_day, hour=hh, minute=mm, second=0, microsecond=0)
+    if candidate > now:
+        return candidate
+    next_year = year + (month // 12)
+    next_month = (month % 12) + 1
+    max_days_next = calendar.monthrange(next_year, next_month)[1]
+    actual_day_next = min(day, max_days_next)
+    return now.replace(year=next_year, month=next_month, day=actual_day_next, hour=hh, minute=mm, second=0, microsecond=0)
 
 
 def calc_next_run(rule: str, now: datetime) -> datetime:
@@ -493,6 +514,15 @@ def calc_next_run(rule: str, now: datetime) -> datetime:
         hh = int(parts[1])
         mm = int(parts[2])
         return (now + timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+    elif kind == "monthly":
+        day = int(parts[1])
+        hh = int(parts[2])
+        mm = int(parts[3])
+        next_year = now.year + (now.month // 12)
+        next_month = (now.month % 12) + 1
+        max_days = calendar.monthrange(next_year, next_month)[1]
+        actual_day = min(day, max_days)
+        return now.replace(year=next_year, month=next_month, day=actual_day, hour=hh, minute=mm, second=0, microsecond=0)
     elif kind == "every_days":
         days = int(parts[1])
         hh = int(parts[2])
@@ -510,8 +540,72 @@ def parse_periodicity(text: str, now: datetime) -> Optional[Tuple[str, str, date
     - каждую пятницу в 12 00 / 12:00 / 12.00 / в 12
     - каждый понедельник 09:30
     - каждый день в 18:00
+    - каждый месяц 1 числа в 12:00 / каждое 1 число в 12:00 / каждый месяц в 12:00
     - каждые 3 дня / каждые 12 часов
     """
+    # 0. Ежемесячные повторения:
+    # Вариант A: "1 числа каждого месяца в 12:00"
+    p_m1 = (
+        r'\b(\d{1,2})(?:-?(?:е|го|ье|ья))?\s+числа\s+(?:кажд(?:ого\s+месяца|ый\s+месяц)|в\s+месяц)'
+        r'(?:\s+(?:в\s+)?(\d{1,2})(?:[:.\s](\d{2}))?)?\b'
+    )
+    m_m1 = re.search(p_m1, text, re.IGNORECASE)
+    if m_m1:
+        day = int(m_m1.group(1))
+        hh = int(m_m1.group(2)) if m_m1.group(2) else 12
+        mm = int(m_m1.group(3)) if m_m1.group(3) else 0
+        if 1 <= day <= 31:
+            clean = (text[:m_m1.start()] + " " + text[m_m1.end():]).strip()
+            rule = f"monthly:{day}:{hh:02d}:{mm:02d}"
+            first_run = calc_monthly_candidate(day, hh, mm, now)
+            return clean, rule, first_run
+
+    # Вариант B: "каждое 1 число в 12:00" / "каждого 15 числа в 12:00"
+    p_m2 = (
+        r'\bкажд(?:ое|ого)\s+(\d{1,2})(?:-?(?:е|го|ье|ья))?\s+числ(?:о|а)'
+        r'(?:\s+(?:в\s+)?(\d{1,2})(?:[:.\s](\d{2}))?)?\b'
+    )
+    m_m2 = re.search(p_m2, text, re.IGNORECASE)
+    if m_m2:
+        day = int(m_m2.group(1))
+        hh = int(m_m2.group(2)) if m_m2.group(2) else 12
+        mm = int(m_m2.group(3)) if m_m2.group(3) else 0
+        if 1 <= day <= 31:
+            clean = (text[:m_m2.start()] + " " + text[m_m2.end():]).strip()
+            rule = f"monthly:{day}:{hh:02d}:{mm:02d}"
+            first_run = calc_monthly_candidate(day, hh, mm, now)
+            return clean, rule, first_run
+
+    # Вариант C: "каждый месяц 1 числа в 12:00" / "каждый месяц 1-го числа" / "раз в месяц 5 числа"
+    p_m3 = (
+        r'\b(?:кажд(?:ый|ого)\s+месяц(?:а)?|раз\s+в\s+месяц)\s+(\d{1,2})(?:-?(?:е|го|ье|ья))?(?:\s+числ(?:а|о))?'
+        r'(?:\s+(?:в\s+)?(\d{1,2})(?:[:.\s](\d{2}))?)?\b'
+    )
+    m_m3 = re.search(p_m3, text, re.IGNORECASE)
+    if m_m3:
+        day = int(m_m3.group(1))
+        hh = int(m_m3.group(2)) if m_m3.group(2) else 12
+        mm = int(m_m3.group(3)) if m_m3.group(3) else 0
+        if 1 <= day <= 31:
+            clean = (text[:m_m3.start()] + " " + text[m_m3.end():]).strip()
+            rule = f"monthly:{day}:{hh:02d}:{mm:02d}"
+            first_run = calc_monthly_candidate(day, hh, mm, now)
+            return clean, rule, first_run
+
+    # Вариант D: "каждый месяц в 12:00" / "раз в месяц в 12:00" / "каждый месяц" (число по умолчанию 1-е)
+    p_m4 = (
+        r'\b(?:кажд(?:ый|ого)\s+месяц(?:а)?|раз\s+в\s+месяц)'
+        r'(?:\s+(?:в\s+)?(\d{1,2})(?:[:.\s](\d{2}))?)?\b'
+    )
+    m_m4 = re.search(p_m4, text, re.IGNORECASE)
+    if m_m4:
+        day = 1
+        hh = int(m_m4.group(1)) if m_m4.group(1) else 12
+        mm = int(m_m4.group(2)) if m_m4.group(2) else 0
+        clean = (text[:m_m4.start()] + " " + text[m_m4.end():]).strip()
+        rule = f"monthly:{day}:{hh:02d}:{mm:02d}"
+        first_run = calc_monthly_candidate(day, hh, mm, now)
+        return clean, rule, first_run
     p1 = (
         r'\bкажд(?:ый|ую|ое|ые)\s+'
         r'(день|понедельник|пн|вторник|вт|среду|среда|ср|четверг|чт|пятницу|пятница|пт|субботу|суббота|сб|воскресенье|вс)'
@@ -889,6 +983,7 @@ async def cmd_help(message: types.Message):
         "📖 **Гайд по использованию:**\n\n"
         "1️⃣ **Одиночная задача (`/task`):**\n"
         "• `/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
+        "• `/task Оплатить интернет каждый месяц 1 числа в 12:00 @ivan`\n"
         "• С описанием:\n"
         "  `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу`\n\n"
         "2️⃣ **Групповая задача с подзадачами (`/gtask`):**\n"
@@ -899,10 +994,15 @@ async def cmd_help(message: types.Message):
         "2. Пропылесосить коридор @ivan\n"
         "3. Вымыть ванную @masha\n"
         "```\n"
-        "3️⃣ **Автоматическая смена ответственного:**\n"
+        "3️⃣ **Форматы расписания:**\n"
+        "• Ежемесячно: `каждый месяц 1 числа в 12:00`, `20 числа каждого месяца в 10:00`, `каждое 1 число в 12:00`, `каждый месяц в 12:00`\n"
+        "• По дням недели: `каждую пятницу в 12:00`, `каждый понедельник 09:30`\n"
+        "• Каждый день: `каждый день в 19:00`\n"
+        "• Интервалы: `каждые 3 дня`, `каждые 12 часов`\n\n"
+        "4️⃣ **Автоматическая смена ответственного:**\n"
         "• Для обычной задачи: переключает исполнителя по кругу.\n"
         "• Для групповой задачи: **сдвигает все подзадачи по кругу на 1 шаг** (каждый переходит на следующую обязанность)!\n\n"
-        "4️⃣ **Управление (`/tasks`):**\n"
+        "5️⃣ **Управление (`/tasks`):**\n"
         "• `[Название / 👥 Название]` — открыть задачу с подробностями и подзадачами\n"
         "• `🗑` — удалить задачу\n"
         "• `👤` — сдвинуть исполнителей по кругу"
@@ -918,6 +1018,7 @@ async def cmd_task(message: types.Message, command: CommandObject):
             "❗ Укажите, что нужно делать, как часто и кто ответственный.\n\n"
             "**Примеры:**\n"
             "• `/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
+            "• `/task Оплатить интернет каждый месяц 1 числа в 12:00 @ivan`\n"
             "• `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу` (с описанием)\n"
             "• Или со следующей строки:\n"
             "`/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
@@ -939,9 +1040,11 @@ async def cmd_task(message: types.Message, command: CommandObject):
         await message.reply(
             "❗ Укажите периодичность задачи!\n\n"
             "**Примеры:**\n"
+            "• `каждый месяц 1 числа в 12:00` (или `20 числа каждого месяца в 10:00`)\n"
             "• `каждую пятницу в 12:00` (или `каждую пятницу в 12 00`)\n"
             "• `каждый понедельник 09:30`\n"
-            "• `каждый день в 19:00`\n\n"
+            "• `каждый день в 19:00`\n"
+            "• `каждые 3 дня`\n\n"
             "**С описанием:**\n"
             "• `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу`",
             parse_mode="Markdown",
@@ -1021,6 +1124,7 @@ async def cmd_gtask(message: types.Message, command: CommandObject):
         await message.reply(
             "❗ Укажите периодичность для групповой задачи в первой строке!\n\n"
             "**Пример:**\n"
+            "• `каждый месяц 1 числа в 11:00`\n"
             "• `каждую субботу в 11:00`\n"
             "• `каждую пятницу в 12:00`\n"
             "• `каждый понедельник 09:30`",
