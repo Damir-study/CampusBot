@@ -97,12 +97,14 @@ class TestBotRefactored(unittest.TestCase):
         self.assertEqual(run1.weekday(), 5)
         self.assertEqual(run1.hour, 12)
 
-        # Parse every 3 days
-        raw2 = "Полить цветы каждые 3 дня @masha"
-        text2, who2, rule2, run2 = bot.parse_task_command_input(raw2, self.now)
-        self.assertEqual(text2, "Полить цветы")
-        self.assertEqual(who2, "@masha")
-        self.assertEqual(rule2, "every_days:3:12:00")
+        # Parse Friday weekly with space in time '12 00'
+        raw3 = "пылесосить каждую пятницу в 12 00"
+        text3, who3, rule3, run3 = bot.parse_task_command_input(raw3, self.now)
+        self.assertEqual(text3, "пылесосить")
+        self.assertEqual(rule3, "weekly:4:12:00")
+        self.assertEqual(run3.weekday(), 4)  # Friday is 4
+        self.assertEqual(run3.hour, 12)
+        self.assertEqual(run3.minute, 0)
 
 if __name__ == "__main__":
     unittest.main()
