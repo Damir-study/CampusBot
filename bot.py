@@ -117,11 +117,16 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id INTEGER NOT NULL,
                 text TEXT NOT NULL,
+                description TEXT,
                 assignee TEXT,
                 order_idx INTEGER DEFAULT 0,
                 FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
             )
         """)
+        cur.execute("PRAGMA table_info(subtasks)")
+        sub_columns = [row["name"] for row in cur.fetchall()]
+        if "description" not in sub_columns:
+            conn.execute("ALTER TABLE subtasks ADD COLUMN description TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks ON subtasks (task_id, order_idx)")
 
         conn.execute("""
@@ -306,10 +311,10 @@ def db_add_group_task(
         for idx, sub in enumerate(subtasks):
             cur.execute(
                 """
-                INSERT INTO subtasks (task_id, text, assignee, order_idx)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO subtasks (task_id, text, description, assignee, order_idx)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (task_id, sub["text"], sub.get("assignee"), idx),
+                (task_id, sub["text"], sub.get("description"), sub.get("assignee"), idx),
             )
 
         return task_id
@@ -338,7 +343,15 @@ def db_rotate_group_task(task_id: int) -> Tuple[bool, list[dict], list[dict]]:
     if len(subtasks) <= 1 or len(set(assignees)) <= 1:
         return False, [], []
 
-    old_list = [{"id": s["id"], "text": s["text"], "assignee": s["assignee"]} for s in subtasks]
+    old_list = [
+        {
+            "id": s["id"],
+            "text": s["text"],
+            "description": s["description"] if "description" in s.keys() else None,
+            "assignee": s["assignee"],
+        }
+        for s in subtasks
+    ]
 
     # Сдвиг исполнителей по кругу: каждый участник переходит на следующую подзадачу (0 -> 1 -> 2 -> 0)
     shifted_assignees = [assignees[-1]] + assignees[:-1]
@@ -348,7 +361,12 @@ def db_rotate_group_task(task_id: int) -> Tuple[bool, list[dict], list[dict]]:
         cur = conn.cursor()
         for s, new_who in zip(subtasks, shifted_assignees):
             cur.execute("UPDATE subtasks SET assignee = ? WHERE id = ?", (new_who, s["id"]))
-            new_list.append({"id": s["id"], "text": s["text"], "assignee": new_who})
+            new_list.append({
+                "id": s["id"],
+                "text": s["text"],
+                "description": s["description"] if "description" in s.keys() else None,
+                "assignee": new_who,
+            })
 
     return True, old_list, new_list
 
@@ -708,6 +726,17 @@ def extract_title_and_description(text: str) -> Tuple[str, Optional[str]]:
         if cand_title and cand_desc:
             return cand_title, cand_desc
 
+    # 4. В скобках в конце строки: Название (Описание)
+    m_paren = re.search(r'\(([^)]+)\)\s*$', text)
+    if m_paren:
+        cand_title = text[:m_paren.start()].strip()
+        cand_desc = m_paren.group(1).strip()
+        cand_desc = re.sub(r'^(?:описание|desc|description)\s*[:\-–—]?\s*', '', cand_desc, flags=re.IGNORECASE).strip()
+        cand_title = re.sub(r'[\s\-–—:]+$', '', cand_title).strip()
+        cand_title = re.sub(r'[ \t]+', ' ', cand_title).strip()
+        if cand_title and cand_desc:
+            return cand_title, cand_desc
+
     text = re.sub(r'[ \t]+', ' ', text).strip()
     return text, None
 
@@ -747,9 +776,9 @@ def parse_group_task_command_input(
     """
     Парсит групповую задачу с подзадачами:
     /gtask Генеральная уборка каждую субботу в 11:00
-    1. Помыть кухню @alex
-    2. Пропылесосить @ivan
-    3. Помыть ванную @masha
+    1. Помыть кухню @alex | Тщательно вымыть плиту и раковину
+    2. Пропылесосить @ivan (взять пылесос в шкафу)
+    3. Помыть ванную @masha // использовать синюю тряпку
 
     Возвращает (title, rule, first_run, subtasks, description).
     """
@@ -793,8 +822,10 @@ def parse_group_task_command_input(
         line_text = re.sub(r'[ \t]+', ' ', line_text).strip()
 
         if line_text:
+            sub_title, sub_desc = extract_title_and_description(line_text)
             subtasks.append({
-                "text": line_text,
+                "text": sub_title,
+                "description": sub_desc,
                 "assignee": assignee,
             })
 
@@ -848,6 +879,17 @@ def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def format_subtask_line(idx: int, s: sqlite3.Row | dict) -> str:
+    text = s["text"]
+    assignee = s["assignee"] if "assignee" in s.keys() else None
+    desc = s["description"] if ("description" in s.keys() and s["description"]) else None
+    who = f"**{assignee}**" if assignee else "*не назначен*"
+    line = f"{idx}. {text} — {who}"
+    if desc:
+        line += f"\n   📝 _{desc}_"
+    return line
+
+
 def format_task_short_info(task: sqlite3.Row) -> str:
     """Форматирует краткую информацию: задача, описание (если есть), исполнитель/подзадачи и следующий срок."""
     next_time = format_dt(task["remind_at"])
@@ -862,8 +904,7 @@ def format_task_short_info(task: sqlite3.Row) -> str:
         subtasks = db_get_subtasks(task["id"])
         if subtasks:
             for idx, s in enumerate(subtasks, 1):
-                who = f"**{s['assignee']}**" if s['assignee'] else "*не назначен*"
-                lines.append(f"{idx}. {s['text']} — {who}")
+                lines.append(format_subtask_line(idx, s))
         else:
             lines.append("*(нет подзадач)*")
         return "\n".join(lines)
@@ -988,11 +1029,12 @@ async def cmd_help(message: types.Message):
         "  `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу`\n\n"
         "2️⃣ **Групповая задача с подзадачами (`/gtask`):**\n"
         "Одна большая задача, у которой есть подзадачи, и у каждой подзадачи свой исполнитель.\n"
+        "Для подзадач тоже можно указывать описание (через `|`, `//` или в скобках `(...)`)!\n"
         "```text\n"
         "/gtask Генеральная уборка каждую субботу в 11:00\n"
-        "1. Помыть кухню @alex\n"
-        "2. Пропылесосить коридор @ivan\n"
-        "3. Вымыть ванную @masha\n"
+        "1. Помыть кухню @alex | Вымыть плиту и раковину\n"
+        "2. Пропылесосить коридор @ivan (взять пылесос в шкафу)\n"
+        "3. Вымыть ванную @masha // синяя тряпка\n"
         "```\n"
         "3️⃣ **Форматы расписания:**\n"
         "• Ежемесячно: `каждый месяц 1 числа в 12:00`, `20 числа каждого месяца в 10:00`, `каждое 1 число в 12:00`, `каждый месяц в 12:00`\n"
@@ -1103,9 +1145,9 @@ async def cmd_gtask(message: types.Message, command: CommandObject):
             "**Пример:**\n"
             "```text\n"
             "/gtask Генеральная уборка каждую субботу в 11:00\n"
-            "1. Помыть кухню @alex\n"
-            "2. Пропылесосить коридор @ivan\n"
-            "3. Вымыть ванную @masha\n"
+            "1. Помыть кухню @alex | Вымыть плиту и раковину\n"
+            "2. Пропылесосить коридор @ivan (взять пылесос в шкафу)\n"
+            "3. Вымыть ванную @masha // синяя тряпка\n"
             "```",
             parse_mode="Markdown",
         )
@@ -1138,9 +1180,9 @@ async def cmd_gtask(message: types.Message, command: CommandObject):
             "**Пример:**\n"
             "```text\n"
             "/gtask Генеральная уборка каждую субботу в 11:00\n"
-            "1. Помыть кухню @alex\n"
-            "2. Пропылесосить коридор @ivan\n"
-            "3. Вымыть ванную @masha\n"
+            "1. Помыть кухню @alex | Вымыть плиту и раковину\n"
+            "2. Пропылесосить коридор @ivan (взять пылесос в шкафу)\n"
+            "3. Вымыть ванную @masha // синяя тряпка\n"
             "```",
             parse_mode="Markdown",
         )
@@ -1173,8 +1215,7 @@ async def cmd_gtask(message: types.Message, command: CommandObject):
     lines.append(f"⏰ Первое напоминание: **{format_dt(first_run.isoformat())}**\n")
     lines.append("📋 **Подзадачи:**")
     for idx, s in enumerate(subtasks, 1):
-        who = f"**{s['assignee']}**" if s['assignee'] else "*не назначен*"
-        lines.append(f"{idx}. {s['text']} — {who}")
+        lines.append(format_subtask_line(idx, s))
 
     desc = "\n".join(lines)
     detail_btn = InlineKeyboardMarkup(
@@ -1280,8 +1321,7 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
         lines.append(f"⏰ **В следующий раз:** {format_dt(task['remind_at'])}\n")
         lines.append("📋 **Новое распределение:**")
         for idx, s in enumerate(new_subs, 1):
-            who = f"**{s['assignee']}**" if s['assignee'] else "*не назначен*"
-            lines.append(f"{idx}. {s['text']} — {who}")
+            lines.append(format_subtask_line(idx, s))
         text = "\n".join(lines)
         try:
             await callback.message.answer(text, parse_mode="Markdown")
@@ -1349,8 +1389,7 @@ async def callback_rotate_assignee_reminder(callback: types.CallbackQuery):
         lines.append(f"🔁 Расписание: **{rule_desc}**\n")
         lines.append("📋 **Подзадачи (сдвинуты по кругу):**")
         for idx, s in enumerate(new_subs, 1):
-            who = f"**{s['assignee']}**" if s['assignee'] else "*не назначен*"
-            lines.append(f"{idx}. {s['text']} — {who}")
+            lines.append(format_subtask_line(idx, s))
         text = "\n".join(lines)
         keyboard = make_reminder_keyboard(task_id, is_group=True)
         try:
@@ -1464,8 +1503,7 @@ async def reminder_worker(bot: Bot):
                     lines.append("📋 **Подзадачи:**")
                     if subtasks:
                         for idx, s in enumerate(subtasks, 1):
-                            who = f"**{s['assignee']}**" if s['assignee'] else "*не назначен*"
-                            lines.append(f"{idx}. {s['text']} — {who}")
+                            lines.append(format_subtask_line(idx, s))
                     else:
                         lines.append("*(нет подзадач)*")
                     text = "\n".join(lines)

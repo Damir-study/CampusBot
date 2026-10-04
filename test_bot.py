@@ -213,9 +213,29 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(desc, "Убраться тщательно")
         self.assertEqual(rule, "weekly:5:11:00")
         self.assertEqual(len(subtasks), 3)
-        self.assertEqual(subtasks[0], {"text": "Помыть кухню", "assignee": "@alex"})
-        self.assertEqual(subtasks[1], {"text": "Пропылесосить коридор", "assignee": "@ivan"})
-        self.assertEqual(subtasks[2], {"text": "Вымыть ванную", "assignee": "@masha"})
+        self.assertEqual(subtasks[0], {"text": "Помыть кухню", "description": None, "assignee": "@alex"})
+        self.assertEqual(subtasks[1], {"text": "Пропылесосить коридор", "description": None, "assignee": "@ivan"})
+        self.assertEqual(subtasks[2], {"text": "Вымыть ванную", "description": None, "assignee": "@masha"})
+
+    def test_parse_group_task_with_subtask_descriptions(self):
+        raw = (
+            "Уборка каждую субботу в 11:00\n"
+            "1. Помыть кухню @alex | Тщательно вымыть плиту и раковину\n"
+            "2. Пропылесосить коридор @ivan (взять пылесос в шкафу)\n"
+            "3. Вымыть ванную @masha // синяя тряпка\n"
+        )
+        title, rule, first_run, subtasks, desc = bot.parse_group_task_command_input(raw, self.now)
+        self.assertEqual(title, "Уборка")
+        self.assertEqual(len(subtasks), 3)
+        self.assertEqual(subtasks[0]["text"], "Помыть кухню")
+        self.assertEqual(subtasks[0]["description"], "Тщательно вымыть плиту и раковину")
+        self.assertEqual(subtasks[0]["assignee"], "@alex")
+        self.assertEqual(subtasks[1]["text"], "Пропылесосить коридор")
+        self.assertEqual(subtasks[1]["description"], "взять пылесос в шкафу")
+        self.assertEqual(subtasks[1]["assignee"], "@ivan")
+        self.assertEqual(subtasks[2]["text"], "Вымыть ванную")
+        self.assertEqual(subtasks[2]["description"], "синяя тряпка")
+        self.assertEqual(subtasks[2]["assignee"], "@masha")
 
     def test_parse_group_task_semicolon_format(self):
         raw = "Дежурство каждый понедельник в 10:00; 1. Полить цветы @alex; 2. Вынести мусор @masha"
@@ -229,9 +249,9 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
     def test_add_and_rotate_group_task(self):
         chat_id = 12345
         subtasks_data = [
-            {"text": "Помыть кухню", "assignee": "@alex"},
-            {"text": "Пропылесосить", "assignee": "@ivan"},
-            {"text": "Вымыть ванную", "assignee": "@masha"},
+            {"text": "Помыть кухню", "description": "Спецсредство под раковиной", "assignee": "@alex"},
+            {"text": "Пропылесосить", "description": None, "assignee": "@ivan"},
+            {"text": "Вымыть ванную", "description": "Зеркало протереть", "assignee": "@masha"},
         ]
         task_id = bot.db_add_group_task(
             chat_id=chat_id,
@@ -255,8 +275,11 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
         subs = bot.db_get_subtasks(task_id)
         self.assertEqual(len(subs), 3)
         self.assertEqual(subs[0]["assignee"], "@alex")
+        self.assertEqual(subs[0]["description"], "Спецсредство под раковиной")
         self.assertEqual(subs[1]["assignee"], "@ivan")
+        self.assertIsNone(subs[1]["description"])
         self.assertEqual(subs[2]["assignee"], "@masha")
+        self.assertEqual(subs[2]["description"], "Зеркало протереть")
 
         # Проверка авторегистрации участников
         members = bot.db_get_chat_members(chat_id)
@@ -269,8 +292,15 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
         ok, old_subs, new_subs = bot.db_rotate_group_task(task_id)
         self.assertTrue(ok)
         self.assertEqual(new_subs[0]["assignee"], "@masha")
+        self.assertEqual(new_subs[0]["description"], "Спецсредство под раковиной")
         self.assertEqual(new_subs[1]["assignee"], "@alex")
         self.assertEqual(new_subs[2]["assignee"], "@ivan")
+        self.assertEqual(new_subs[2]["description"], "Зеркало протереть")
+
+        # Проверка форматирования строки подзадачи с описанием
+        formatted_line = bot.format_subtask_line(1, new_subs[0])
+        self.assertIn("Помыть кухню — **@masha**", formatted_line)
+        self.assertIn("📝 _Спецсредство под раковиной_", formatted_line)
 
         # 2-я ротация:
         # 0: @ivan, 1: @masha, 2: @alex
