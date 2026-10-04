@@ -1,10 +1,12 @@
 """
 Telegram Task & Reminder Bot for Groups
+Управление постоянными регулярными задачами.
 Запуск одним файлом: python bot.py
 """
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import logging
 import os
@@ -17,6 +19,8 @@ import zoneinfo
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -26,17 +30,14 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
-# Загрузка переменных окружения
 load_dotenv()
 
-# Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("task_bot")
 
-# Конфигурация
 DB_PATH = Path(os.getenv("DB_PATH", "tasks.db"))
 DEFAULT_TZ_NAME = os.getenv("TIMEZONE", "Europe/Moscow")
 
@@ -71,9 +72,6 @@ RECURRENCE_DAYS_DESC = {
 # РАБОТА С БАЗОЙ ДАННЫХ (SQLite)
 # ============================================================================
 
-from contextlib import contextmanager
-
-
 @contextmanager
 def db_session():
     conn = sqlite3.connect(DB_PATH)
@@ -86,7 +84,6 @@ def db_session():
 
 
 def init_db():
-    """Инициализация и автоматическая миграция таблиц базы данных."""
     with db_session() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
@@ -97,24 +94,16 @@ def init_db():
                 creator_id INTEGER NOT NULL,
                 creator_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                remind_at TEXT,
+                remind_at TEXT NOT NULL,
                 is_completed INTEGER DEFAULT 0,
                 is_reminded INTEGER DEFAULT 0,
                 completed_at TEXT,
                 completed_by TEXT,
-                is_recurring INTEGER DEFAULT 0,
-                recurrence_rule TEXT
+                recurrence_rule TEXT NOT NULL
             )
         """)
-        # Миграция для ранее созданных баз
-        for col, col_type in [("is_recurring", "INTEGER DEFAULT 0"), ("recurrence_rule", "TEXT")]:
-            try:
-                conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
-            except sqlite3.OperationalError:
-                pass  # Колонка уже существует
-
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_active ON tasks (chat_id, is_completed)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders ON tasks (is_completed, is_reminded, remind_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat ON tasks (chat_id, is_completed)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders ON tasks (is_reminded, remind_at)")
     logger.info("База данных готова к работе: %s", DB_PATH.resolve())
 
 
@@ -124,12 +113,11 @@ def db_add_task(
     assignee: Optional[str],
     creator_id: int,
     creator_name: str,
-    remind_at: Optional[datetime],
-    is_recurring: int = 0,
-    recurrence_rule: Optional[str] = None,
+    remind_at: datetime,
+    recurrence_rule: str,
 ) -> int:
     now_iso = datetime.now(BOT_TZ).isoformat()
-    remind_iso = remind_at.isoformat() if remind_at else None
+    remind_iso = remind_at.isoformat()
 
     with db_session() as conn:
         cur = conn.cursor()
@@ -137,9 +125,9 @@ def db_add_task(
             """
             INSERT INTO tasks (
                 chat_id, text, assignee, creator_id, creator_name,
-                created_at, remind_at, is_recurring, recurrence_rule
+                created_at, remind_at, recurrence_rule
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chat_id,
@@ -149,7 +137,6 @@ def db_add_task(
                 creator_name,
                 now_iso,
                 remind_iso,
-                is_recurring,
                 recurrence_rule,
             ),
         )
@@ -163,101 +150,24 @@ def db_get_task(task_id: int) -> Optional[sqlite3.Row]:
         return cur.fetchone()
 
 
-def db_get_active_tasks(chat_id: int) -> list[sqlite3.Row]:
+def db_get_all_tasks(chat_id: int) -> list[sqlite3.Row]:
     with db_session() as conn:
         cur = conn.cursor()
         cur.execute(
             """
             SELECT * FROM tasks
-            WHERE chat_id = ? AND is_completed = 0
-            ORDER BY
-                is_recurring DESC,
-                CASE WHEN remind_at IS NULL THEN 1 ELSE 0 END,
-                remind_at ASC,
-                id ASC
+            WHERE chat_id = ?
+            ORDER BY id ASC
             """,
             (chat_id,),
         )
         return cur.fetchall()
 
 
-def db_get_my_tasks(chat_id: int, username: Optional[str]) -> list[sqlite3.Row]:
-    with db_session() as conn:
-        cur = conn.cursor()
-        if username:
-            user_tag = f"@{username.lstrip('@')}"
-            cur.execute(
-                """
-                SELECT * FROM tasks
-                WHERE chat_id = ? AND is_completed = 0 AND (assignee = ? OR assignee IS NULL)
-                ORDER BY
-                    is_recurring DESC,
-                    CASE WHEN remind_at IS NULL THEN 1 ELSE 0 END,
-                    remind_at ASC,
-                    id ASC
-                """,
-                (chat_id, user_tag),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT * FROM tasks
-                WHERE chat_id = ? AND is_completed = 0
-                ORDER BY id ASC
-                """,
-                (chat_id,),
-            )
-        return cur.fetchall()
-
-
-def db_complete_task(task_id: int, completed_by: str) -> Tuple[bool, bool, Optional[datetime]]:
-    """
-    Завершение задачи.
-    Возвращает (success, is_recurring, next_run_dt).
-    Для повторяющихся задач планирует следующее повторение и не закрывает задачу насовсем.
-    """
-    task = db_get_task(task_id)
-    if not task or task["is_completed"]:
-        return False, False, None
-
-    now = datetime.now(BOT_TZ)
-    now_iso = now.isoformat()
-
-    if task["is_recurring"] and task["recurrence_rule"]:
-        next_run = calc_next_run_from_rule(task["recurrence_rule"], now)
-        next_iso = next_run.isoformat()
-        with db_session() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                UPDATE tasks
-                SET remind_at = ?, is_reminded = 0, completed_at = ?, completed_by = ?
-                WHERE id = ?
-                """,
-                (next_iso, now_iso, completed_by, task_id),
-            )
-            return True, True, next_run
-    else:
-        with db_session() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                UPDATE tasks
-                SET is_completed = 1, completed_at = ?, completed_by = ?
-                WHERE id = ? AND is_completed = 0
-                """,
-                (now_iso, completed_by, task_id),
-            )
-            return True, False, None
-
-
 def db_assign_task(task_id: int, new_assignee: str) -> bool:
     with db_session() as conn:
         cur = conn.cursor()
-        cur.execute(
-            "UPDATE tasks SET assignee = ? WHERE id = ? AND is_completed = 0",
-            (new_assignee, task_id),
-        )
+        cur.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (new_assignee, task_id))
         return cur.rowcount > 0
 
 
@@ -268,19 +178,27 @@ def db_delete_task(task_id: int) -> bool:
         return cur.rowcount > 0
 
 
-def db_update_remind(task_id: int, new_remind_at: datetime) -> bool:
-    remind_iso = new_remind_at.isoformat()
+def db_complete_task(task_id: int, completed_by: str) -> Tuple[bool, Optional[datetime]]:
+    task = db_get_task(task_id)
+    if not task:
+        return False, None
+
+    now = datetime.now(BOT_TZ)
+    now_iso = now.isoformat()
+    next_run = calc_next_run(task["recurrence_rule"], now)
+    next_iso = next_run.isoformat()
+
     with db_session() as conn:
         cur = conn.cursor()
         cur.execute(
             """
             UPDATE tasks
-            SET remind_at = ?, is_reminded = 0
-            WHERE id = ? AND is_completed = 0
+            SET remind_at = ?, is_reminded = 0, completed_at = ?, completed_by = ?
+            WHERE id = ?
             """,
-            (remind_iso, task_id),
+            (next_iso, now_iso, completed_by, task_id),
         )
-        return cur.rowcount > 0
+        return True, next_run
 
 
 def db_get_pending_reminders(now_dt: datetime) -> list[sqlite3.Row]:
@@ -290,9 +208,7 @@ def db_get_pending_reminders(now_dt: datetime) -> list[sqlite3.Row]:
         cur.execute(
             """
             SELECT * FROM tasks
-            WHERE is_completed = 0
-              AND is_reminded = 0
-              AND remind_at IS NOT NULL
+            WHERE is_reminded = 0
               AND remind_at <= ?
             ORDER BY remind_at ASC
             """,
@@ -307,234 +223,141 @@ def db_mark_reminded(task_id: int):
         cur.execute("UPDATE tasks SET is_reminded = 1 WHERE id = ?", (task_id,))
 
 
-def db_get_recent_completed(chat_id: int, limit: int = 5) -> list[sqlite3.Row]:
-    with db_session() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT * FROM tasks
-            WHERE chat_id = ? AND completed_at IS NOT NULL
-            ORDER BY completed_at DESC
-            LIMIT ?
-            """,
-            (chat_id, limit),
-        )
-        return cur.fetchall()
-
-
 # ============================================================================
-# РАСЧЕТ И ПАРСИНГ РЕГУЛЯРНЫХ (ПОСТОЯННЫХ) ЗАДАЧ
+# РАСЧЕТ И ПАРСИНГ ПЕРИОДИЧНОСТИ
 # ============================================================================
 
-def calc_next_weekly(target_weekday: int, hour: int, minute: int, current_dt: datetime) -> datetime:
-    """Вычисляет следующий день недели (0=пн ... 6=вс) в указанное время."""
-    days_ahead = target_weekday - current_dt.weekday()
-    candidate = current_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if days_ahead < 0 or (days_ahead == 0 and candidate <= current_dt):
-        days_ahead += 7
-    return candidate + timedelta(days=days_ahead)
-
-
-def calc_next_daily(hour: int, minute: int, current_dt: datetime) -> datetime:
-    candidate = current_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if candidate <= current_dt:
-        candidate += timedelta(days=1)
-    return candidate
-
-
-def calc_next_run_from_rule(rule: str, current_dt: datetime) -> datetime:
-    """Вычисляет дату следующего запуска по правилу повторения."""
-    parts = rule.split(":")
-    if parts[0] == "weekly":
-        target_day = int(parts[1])
-        hour = int(parts[2])
-        minute = int(parts[3])
-        # При завершении задачи сегодня ищем следующее появление через 7 дней
-        days_ahead = target_day - current_dt.weekday()
-        if days_ahead <= 0:
-            days_ahead += 7
-        return (current_dt + timedelta(days=days_ahead)).replace(
-            hour=hour, minute=minute, second=0, microsecond=0
-        )
-    elif parts[0] == "daily":
-        hour = int(parts[1])
-        minute = int(parts[2])
-        return (current_dt + timedelta(days=1)).replace(
-            hour=hour, minute=minute, second=0, microsecond=0
-        )
-    return current_dt + timedelta(days=7)
-
-
-def format_recurrence_rule(rule: Optional[str]) -> str:
+def format_rule_desc(rule: str) -> str:
     if not rule:
-        return ""
+        return "по расписанию"
     parts = rule.split(":")
-    if parts[0] == "weekly":
+    kind = parts[0]
+    if kind == "weekly":
         day_idx = int(parts[1])
-        desc = RECURRENCE_DAYS_DESC.get(day_idx, "каждую неделю")
-        time_str = f"{int(parts[2]):02d}:{int(parts[3]):02d}"
-        return f"{desc} в {time_str}"
-    elif parts[0] == "daily":
-        time_str = f"{int(parts[1]):02d}:{int(parts[2]):02d}"
-        return f"каждый день в {time_str}"
+        day_name = RECURRENCE_DAYS_DESC.get(day_idx, "каждую неделю")
+        return f"{day_name} в {int(parts[2]):02d}:{int(parts[3]):02d}"
+    elif kind == "daily":
+        return f"каждый день в {int(parts[1]):02d}:{int(parts[2]):02d}"
+    elif kind == "every_days":
+        return f"каждые {parts[1]} дн. в {int(parts[2]):02d}:{int(parts[3]):02d}"
+    elif kind == "every_hours":
+        return f"каждые {parts[1]} ч."
     return rule
 
 
-def parse_recurring_phrase(text: str, now: datetime) -> Optional[Tuple[str, str, datetime]]:
+def calc_next_run(rule: str, now: datetime) -> datetime:
+    parts = rule.split(":")
+    kind = parts[0]
+    if kind == "weekly":
+        day_idx = int(parts[1])
+        hh = int(parts[2])
+        mm = int(parts[3])
+        days_ahead = day_idx - now.weekday()
+        if days_ahead <= 0:
+            days_ahead += 7
+        return (now + timedelta(days=days_ahead)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+    elif kind == "daily":
+        hh = int(parts[1])
+        mm = int(parts[2])
+        return (now + timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+    elif kind == "every_days":
+        days = int(parts[1])
+        hh = int(parts[2])
+        mm = int(parts[3])
+        return (now + timedelta(days=days)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+    elif kind == "every_hours":
+        hours = int(parts[1])
+        return now + timedelta(hours=hours)
+    return now + timedelta(days=7)
+
+
+def parse_periodicity(text: str, now: datetime) -> Optional[Tuple[str, str, datetime]]:
     """
-    Распознает постоянное повторение:
-    - "каждую субботу в 12:00", "каждый понедельник 10:00", "каждый день 20:00"
-    Возвращает (очищенный_текст, rule_str, first_run_dt) или None.
+    Распознает периодичность выполнения:
+    - каждую субботу в 12:00
+    - каждый понедельник 09:30
+    - каждый день в 18:00
+    - каждые 3 дня / каждые 12 часов
     """
-    pattern = (
+    # 1. 'каждый/ую/ое <день> [в] HH:MM'
+    p1 = (
         r'\bкажд(?:ый|ую|ое|ые)\s+'
         r'(день|понедельник|пн|вторник|вт|среду|среда|ср|четверг|чт|пятницу|пятница|пт|субботу|суббота|сб|воскресенье|вс)'
-        r'\s+(?:в\s+)?(\d{1,2})[:.](\d{2})\b'
+        r'(?:\s+(?:в\s+)?(\d{1,2})[:.](\d{2}))?\b'
     )
-    m = re.search(pattern, text, re.IGNORECASE)
-    if m:
-        period = m.group(1).lower()
-        hh = int(m.group(2))
-        mm = int(m.group(3))
-        cleaned = (text[:m.start()] + " " + text[m.end():]).strip()
-
+    m1 = re.search(p1, text, re.IGNORECASE)
+    if m1:
+        period = m1.group(1).lower()
+        hh = int(m1.group(2)) if m1.group(2) else 12
+        mm = int(m1.group(3)) if m1.group(3) else 0
+        clean = (text[:m1.start()] + " " + text[m1.end():]).strip()
         if period == "день":
             rule = f"daily:{hh:02d}:{mm:02d}"
-            first_run = calc_next_daily(hh, mm, now)
+            candidate = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if candidate <= now:
+                candidate += timedelta(days=1)
+            return clean, rule, candidate
         else:
             day_idx = DAYS_MAP[period]
             rule = f"weekly:{day_idx}:{hh:02d}:{mm:02d}"
-            first_run = calc_next_weekly(day_idx, hh, mm, now)
+            days_ahead = day_idx - now.weekday()
+            candidate = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if days_ahead < 0 or (days_ahead == 0 and candidate <= now):
+                days_ahead += 7
+            first_run = candidate + timedelta(days=days_ahead)
+            return clean, rule, first_run
 
-        return cleaned, rule, first_run
-
-    return None
-
-
-# ============================================================================
-# ПАРСЕР ДАТЫ И ПАРАМЕТРОВ ЗАДАЧИ
-# ============================================================================
-
-def parse_datetime_russian(raw_time_str: str, now: datetime) -> Optional[Tuple[str, datetime]]:
-    """Распознает русские конструкции времени в строке."""
-    text = raw_time_str
-
-    # 1. Относительное время: "через N мин / часов / дней"
-    m = re.search(
-        r'\bчерез\s+(\d+)\s*(м(?:ин(?:ут[уы]?)?)?|ч(?:ас(?:а|ов)?)?|д(?:н(?:я|ей)?)?)\b',
-        text,
-        re.IGNORECASE,
-    )
-    if m:
-        val = int(m.group(1))
-        unit = m.group(2).lower()
-        if unit.startswith('м'):
-            delta = timedelta(minutes=val)
-        elif unit.startswith('ч'):
-            delta = timedelta(hours=val)
-        elif unit.startswith('д'):
-            delta = timedelta(days=val)
+    # 2. 'каждые N дней / часов'
+    p2 = r'\bкаждые\s+(\d+)\s*(дн(?:я|ей)?|ч(?:ас(?:а|ов)?)?)\b'
+    m2 = re.search(p2, text, re.IGNORECASE)
+    if m2:
+        val = int(m2.group(1))
+        unit = m2.group(2).lower()
+        clean = (text[:m2.start()] + " " + text[m2.end():]).strip()
+        if unit.startswith("д"):
+            rule = f"every_days:{val}:12:00"
+            first_run = (now + timedelta(days=val)).replace(hour=12, minute=0, second=0, microsecond=0)
         else:
-            delta = timedelta(hours=val)
-
-        target = now + delta
-        cleaned = (text[:m.start()] + ' ' + text[m.end():]).strip()
-        return cleaned, target
-
-    # 2. Относительные дни: "сегодня/завтра/послезавтра [в] HH:MM"
-    m = re.search(
-        r'\b(сегодня|завтра|послезавтра)\s+(?:в\s+)?(\d{1,2})[:.](\d{2})\b',
-        text,
-        re.IGNORECASE,
-    )
-    if m:
-        day_word = m.group(1).lower()
-        hour = int(m.group(2))
-        minute = int(m.group(3))
-        days_ahead = 0 if day_word == 'сегодня' else (1 if day_word == 'завтра' else 2)
-        base = (now + timedelta(days=days_ahead)).replace(
-            hour=hour, minute=minute, second=0, microsecond=0
-        )
-        cleaned = (text[:m.start()] + ' ' + text[m.end():]).strip()
-        return cleaned, base
-
-    # 3. Фиксированная дата: "DD.MM[.YYYY] [в] HH:MM"
-    m = re.search(
-        r'\b(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\s+(?:в\s+)?(\d{1,2})[:.](\d{2})\b',
-        text,
-    )
-    if m:
-        day = int(m.group(1))
-        month = int(m.group(2))
-        year = int(m.group(3)) if m.group(3) else now.year
-        if year < 100:
-            year += 2000
-        hour = int(m.group(4))
-        minute = int(m.group(5))
-        try:
-            target = datetime(year, month, day, hour, minute, 0, tzinfo=BOT_TZ)
-            cleaned = (text[:m.start()] + ' ' + text[m.end():]).strip()
-            return cleaned, target
-        except ValueError:
-            pass
-
-    # 4. Просто время: "[в] HH:MM"
-    m = re.search(r'\b(?:в\s+)?(\d{1,2})[:.](\d{2})\b', text)
-    if m:
-        hour = int(m.group(1))
-        minute = int(m.group(2))
-        if 0 <= hour <= 23 and 0 <= minute <= 59:
-            target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if target <= now:
-                target += timedelta(days=1)
-            cleaned = (text[:m.start()] + ' ' + text[m.end():]).strip()
-            return cleaned, target
+            rule = f"every_hours:{val}"
+            first_run = now + timedelta(hours=val)
+        return clean, rule, first_run
 
     return None
 
 
-def parse_task_input(
+def parse_task_command_input(
     raw: str,
     now: datetime,
     reply_user: Optional[types.User] = None,
-) -> Tuple[str, Optional[str], Optional[datetime], int, Optional[str]]:
+) -> Tuple[str, Optional[str], Optional[str], Optional[datetime]]:
     """
-    Разбирает строку задачи.
-    Возвращает (очищенный_текст, assignee, remind_at, is_recurring, recurrence_rule).
+    Разбирает аргументы команды /task.
+    Возвращает (очищенный_текст, assignee, rule, first_run).
     """
     text = raw.strip()
     assignee = None
 
-    # Поиск @username
     user_match = re.search(r'@([a-zA-Z0-9_]{3,32})', text)
     if user_match:
-        assignee = '@' + user_match.group(1)
-        text = (text[:user_match.start()] + ' ' + text[user_match.end():]).strip()
+        assignee = "@" + user_match.group(1)
+        text = (text[:user_match.start()] + " " + text[user_match.end():]).strip()
     elif reply_user and not reply_user.is_bot:
         if reply_user.username:
             assignee = f"@{reply_user.username}"
         else:
             assignee = reply_user.full_name
 
-    # Проверка на регулярное повторение ("каждую субботу в 12:00")
-    rec_res = parse_recurring_phrase(text, now)
-    if rec_res:
-        cleaned_text, rule, remind_at = rec_res
-        cleaned_text = re.sub(r'\s+', ' ', cleaned_text).strip()
-        return cleaned_text, assignee, remind_at, 1, rule
-
-    # Обычное время
-    parsed_time = parse_datetime_russian(text, now)
-    remind_at = None
-    if parsed_time:
-        text, remind_at = parsed_time
+    period_res = parse_periodicity(text, now)
+    if period_res:
+        clean_text, rule, first_run = period_res
+        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
+        return clean_text, assignee, rule, first_run
 
     text = re.sub(r'\s+', ' ', text).strip()
-    return text, assignee, remind_at, 0, None
+    return text, assignee, None, None
 
 
 def format_dt(iso_str: Optional[str]) -> str:
-    """Форматирует дату ISO в читаемый вид с днем недели."""
     if not iso_str:
         return "—"
     try:
@@ -542,7 +365,6 @@ def format_dt(iso_str: Optional[str]) -> str:
         now = datetime.now(BOT_TZ)
         days_ru = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
         day_tag = days_ru[dt.weekday()]
-
         if dt.date() == now.date():
             return f"сегодня ({day_tag}) в {dt.strftime('%H:%M')}"
         elif dt.date() == (now + timedelta(days=1)).date():
@@ -553,31 +375,67 @@ def format_dt(iso_str: Optional[str]) -> str:
 
 
 # ============================================================================
-# INLINE КЛАВИАТУРЫ
+# FSM СОСТОЯНИЯ ДЛЯ СМЕНЫ ОТВЕТСТВЕННОГО
 # ============================================================================
 
-def make_task_list_keyboard(tasks: list[sqlite3.Row], chat_id: int) -> InlineKeyboardMarkup:
-    """Генерация кнопок под списком задач."""
-    buttons = []
-    row = []
+class TaskAssignState(StatesGroup):
+    waiting_for_assignee = State()
 
-    # До 6 быстрых кнопок закрытия
-    for task in tasks[:6]:
-        btn = InlineKeyboardButton(
-            text=f"✅ #{task['id']}",
-            callback_data=f"done:{task['id']}",
-        )
-        row.append(btn)
-        if len(row) == 3:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
 
-    # Кнопка обновления
-    buttons.append([
-        InlineKeyboardButton(text="🔄 Обновить список", callback_data=f"refresh:{chat_id}")
+# ============================================================================
+# КЛАВИАТУРЫ
+# ============================================================================
+
+def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
+    """
+    Для каждой задачи формирует ровно 3 кнопки в одной строке:
+    1) Раскрыть таску полностью (📖)
+    2) Удалить ее (🗑)
+    3) Поменять ответственного за нее (👤)
+    """
+    rows = []
+    for t in tasks:
+        tid = t["id"]
+        row = [
+            InlineKeyboardButton(text=f"📖 #{tid}", callback_data=f"view:{tid}"),
+            InlineKeyboardButton(text=f"🗑 #{tid}", callback_data=f"del:{tid}"),
+            InlineKeyboardButton(text=f"👤 #{tid}", callback_data=f"change_assignee:{tid}"),
+        ]
+        rows.append(row)
+
+    rows.append([
+        InlineKeyboardButton(text="🔄 Обновить список", callback_data="refresh_tasks")
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def make_task_detail_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    """Кнопки в подробном просмотре задачи."""
+    buttons = [
+        [
+            InlineKeyboardButton(text="✅ Отметить выполненной", callback_data=f"done:{task_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="👤 Поменять ответственного", callback_data=f"change_assignee:{task_id}"),
+            InlineKeyboardButton(text="🗑 Удалить задачу", callback_data=f"del:{task_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔙 Назад к списку всех задач", callback_data="refresh_tasks"),
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def make_assignee_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    """Кнопки при выборе смены ответственного."""
+    buttons = [
+        [
+            InlineKeyboardButton(text="✋ Назначить меня", callback_data=f"take_me:{task_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔙 Назад к списку", callback_data="refresh_tasks"),
+        ],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -585,21 +443,15 @@ def make_reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
     """Кнопки под сработавшим напоминанием."""
     buttons = [
         [
-            InlineKeyboardButton(text="✅ Выполнено", callback_data=f"rem_done:{task_id}"),
-            InlineKeyboardButton(text="✋ Взять на себя", callback_data=f"take:{task_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="+15 мин", callback_data=f"snooze:{task_id}:15"),
-            InlineKeyboardButton(text="+1 час", callback_data=f"snooze:{task_id}:60"),
-            InlineKeyboardButton(text="+3 часа", callback_data=f"snooze:{task_id}:180"),
-            InlineKeyboardButton(text="На завтра", callback_data=f"snooze:{task_id}:1440"),
+            InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
+            InlineKeyboardButton(text="👤 Сменить ответственного", callback_data=f"change_assignee:{task_id}"),
         ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 # ============================================================================
-# ОБРАБОТЧИКИ КОМАНД
+# ДИСПЕТЧЕР И ОБРАБОТЧИКИ
 # ============================================================================
 
 dp = Dispatcher()
@@ -608,18 +460,15 @@ dp = Dispatcher()
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     greeting = (
-        "👋 **Привет! Я бот для управления задачами и напоминаниями.**\n\n"
-        "Отлично подхожу для совместной работы в чате на 3 человек!\n\n"
-        "📌 **Основные возможности:**\n"
-        "• `/tasks` — список всех открытых задач с кнопками закрытия\n"
-        "• `/add <текст>` — добавить разовую задачу\n"
-        "• `/repeat <текст>` — добавить **постоянную задачу** (напр. пропылесосить каждую субботу)\n"
-        "• `/assign <номер> @user` — назначить или сменить ответственного\n"
-        "• `/done <номер>` — отметить задачу выполненной\n"
-        "• `/remind <номер> <время>` — перенести срок напоминания\n"
-        "• `/my` — ваши личные задачи\n"
-        "• `/help` — подробная справка с примерами\n\n"
-        "💡 *В группе просто наберите `/` — Telegram сам покажет список всех команд!*"
+        "👋 **Бот для управления постоянными задачами в группе!**\n\n"
+        "📌 **Доступные команды:**\n"
+        "• `/tasks` — список всех задач с кнопками управления\n"
+        "• `/task <текст> <периодичность> [@ответственный]` — создать постоянную задачу\n"
+        "• `/help` — примеры и помощь\n\n"
+        "В списке `/tasks` под каждой задачей ровно 3 кнопки:\n"
+        "1️⃣ **📖** — раскрыть задачу полностью\n"
+        "2️⃣ **🗑** — удалить задачу\n"
+        "3️⃣ **👤** — поменять ответственного"
     )
     await message.answer(greeting, parse_mode="Markdown")
 
@@ -627,37 +476,31 @@ async def cmd_start(message: types.Message):
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
     help_text = (
-        "📖 **Гайд по использованию команд:**\n\n"
-        "1️⃣ **Обычные задачи (`/add`):**\n"
-        "• `/add Купить пиццу @alex завтра 19:00`\n"
-        "• `/add Проверить логи через 30 минут`\n"
-        "• `/add Отправить отчет @masha в 18:00`\n"
-        "• `/add Заказать бумагу` *(без срока)*\n\n"
-        "2️⃣ **Постоянные регулярные задачи (`/repeat`):**\n"
-        "Идеально для уборки, дежурств и регулярных дел:\n"
-        "• `/repeat Пропылесосить каждую субботу в 12:00 @alex`\n"
-        "• `/repeat Вынести мусор каждый понедельник 09:30 @ivan`\n"
-        "• `/repeat Полить цветы каждую среду в 18:00`\n"
-        "• `/repeat Выпить витамины каждый день в 10:00`\n\n"
-        "3️⃣ **Смена ответственного (`/assign`):**\n"
-        "• `/assign 2 @ivan` — передать задачу #2 Ивану\n"
-        "• Или нажмите кнопку **«✋ Взять на себя»** под любым напоминанием!\n\n"
-        "4️⃣ **Завершение повторяющейся задачи:**\n"
-        "Когда вы отмечаете выполненной постоянную задачу (`/done 2` или кнопкой), "
-        "она автоматически переносится на следующую неделю в то же самое время!"
+        "📖 **Как создавать постоянные задачи (`/task`):**\n\n"
+        "Каждая задача должна выполняться регулярно определенным человеком.\n\n"
+        "**Примеры:**\n"
+        "• `/task Пропылесосить каждую субботу в 12:00 @alex`\n"
+        "• `/task Вынести мусор каждый понедельник в 09:30 @ivan`\n"
+        "• `/task Полить цветы каждую среду в 18:00 @masha`\n"
+        "• `/task Дежурство по кухне каждый день в 20:00 @alex`\n"
+        "• `/task Проверить запасы каждые 3 дня @ivan`\n\n"
+        "**Команда `/tasks`:**\n"
+        "Выводит список задач. В каждой строке 3 кнопки:\n"
+        "• `📖 #ID` — открыть задачу со всеми деталями\n"
+        "• `🗑 #ID` — удалить задачу\n"
+        "• `👤 #ID` — сменить ответственного (или нажать «Назначить меня»)"
     )
     await message.answer(help_text, parse_mode="Markdown")
 
 
-@dp.message(Command("add"))
-async def cmd_add(message: types.Message, command: CommandObject):
+@dp.message(Command("task"))
+async def cmd_task(message: types.Message, command: CommandObject):
     raw_args = command.args
-
     if not raw_args:
         await message.reply(
-            "❗ Укажите текст задачи.\n"
-            "Пример: `/add Подготовить отчет @ivan завтра 15:00`\n"
-            "Или для постоянной: `/repeat Пропылесосить каждую субботу 12:00 @alex`",
+            "❗ Укажите, что нужно делать, как часто и кто ответственный.\n\n"
+            "**Пример:**\n"
+            "`/task Пропылесосить каждую субботу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
@@ -665,10 +508,23 @@ async def cmd_add(message: types.Message, command: CommandObject):
     now = datetime.now(BOT_TZ)
     reply_user = message.reply_to_message.from_user if message.reply_to_message else None
 
-    task_text, assignee, remind_at, is_rec, rec_rule = parse_task_input(raw_args, now, reply_user)
+    text, assignee, rule, first_run = parse_task_command_input(raw_args, now, reply_user)
 
-    if not task_text:
+    if not text:
         await message.reply("❗ Текст задачи не может быть пустым.")
+        return
+
+    if not rule or not first_run:
+        await message.reply(
+            "❗ Укажите периодичность задачи!\n\n"
+            "**Примеры:**\n"
+            "• `каждую субботу в 12:00`\n"
+            "• `каждый понедельник 09:30`\n"
+            "• `каждый день в 19:00`\n"
+            "• `каждые 3 дня`\n\n"
+            "Попробуйте: `/task Пропылесосить каждую субботу в 12:00 @alex`",
+            parse_mode="Markdown",
+        )
         return
 
     creator_name = (
@@ -679,81 +535,70 @@ async def cmd_add(message: types.Message, command: CommandObject):
 
     task_id = db_add_task(
         chat_id=message.chat.id,
-        text=task_text,
+        text=text,
         assignee=assignee,
         creator_id=message.from_user.id,
         creator_name=creator_name,
-        remind_at=remind_at,
-        is_recurring=is_rec,
-        recurrence_rule=rec_rule,
+        remind_at=first_run,
+        recurrence_rule=rule,
     )
 
-    assignee_str = f"👤 Ответственный: **{assignee}**\n" if assignee else "👤 Ответственный: *не назначен* (сменить: `/assign {task_id} @user`)\n"
-
-    if is_rec:
-        rule_desc = format_recurrence_rule(rec_rule)
-        remind_str = (
-            f"🔄 Повторение: **{rule_desc}**\n"
-            f"⏰ Ближайшее напоминание: **{format_dt(remind_at.isoformat())}**\n"
-        )
-        title = f"🔄 **Постоянная задача #{task_id} добавлена!**"
-    else:
-        remind_str = (
-            f"⏰ Напоминание: **{format_dt(remind_at.isoformat())}**\n"
-            if remind_at
-            else "⏰ Напоминание: *без срока*\n"
-        )
-        title = f"📋 **Задача #{task_id} добавлена!**"
-
-    response = (
-        f"{title}\n\n"
-        f"📌 **{task_text}**\n"
-        f"{assignee_str}"
-        f"{remind_str}"
+    who_str = f"👤 Ответственный: **{assignee}**" if assignee else "👤 Ответственный: *не назначен*"
+    desc = (
+        f"✅ **Постоянная задача #{task_id} создана!**\n\n"
+        f"📌 **{text}**\n"
+        f"{who_str}\n"
+        f"🔁 Периодичность: **{format_rule_desc(rule)}**\n"
+        f"⏰ Первое напоминание: **{format_dt(first_run.isoformat())}**"
     )
 
-    btn_row = [InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}")]
-    if not assignee or (message.from_user.username and f"@{message.from_user.username}" != assignee):
-        btn_row.append(InlineKeyboardButton(text="✋ Взять на себя", callback_data=f"take:{task_id}"))
+    detail_btn = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="📖 Открыть в /tasks", callback_data=f"view:{task_id}")]]
+    )
+    await message.answer(desc, reply_markup=detail_btn, parse_mode="Markdown")
 
-    await message.answer(response, reply_markup=InlineKeyboardMarkup(inline_keyboard=[btn_row]), parse_mode="Markdown")
 
+@dp.message(Command("tasks"))
+async def cmd_tasks(message: types.Message):
+    tasks = db_get_all_tasks(message.chat.id)
 
-@dp.message(Command("repeat", "recurring"))
-async def cmd_repeat(message: types.Message, command: CommandObject):
-    """Явная команда добавления постоянной задачи."""
-    raw_args = command.args
-    if not raw_args:
-        await message.reply(
-            "❗ Укажите текст регулярной задачи, день недели и время.\n\n"
-            "**Примеры:**\n"
-            "• `/repeat Пропылесосить каждую субботу в 12:00 @alex`\n"
-            "• `/repeat Вынести мусор каждый понедельник в 09:30`\n"
-            "• `/repeat Полить цветы каждый день в 20:00`",
+    if not tasks:
+        await message.answer(
+            "ℹ️ **Список задач пуст.**\n"
+            "Создайте новую постоянную задачу: `/task Пропылесосить каждую субботу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
 
-    # Перенаправляем в логику добавления задачи
-    await cmd_add(message, command)
+    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
+    for t in tasks:
+        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
+        rule_desc = format_rule_desc(t['recurrence_rule'])
+        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
+
+    lines.append(
+        "\n_Кнопки в каждой строке:_\n"
+        "📖 — раскрыть задачу полностью\n"
+        "🗑 — удалить\n"
+        "👤 — поменять ответственного"
+    )
+
+    text = "\n".join(lines)
+    keyboard = make_tasks_keyboard(tasks)
+    await message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
 @dp.message(Command("assign"))
 async def cmd_assign(message: types.Message, command: CommandObject):
-    """Смена ответственного за задачу: /assign <id> @username"""
+    """Смена ответственного через команду: /assign <id> @username"""
     args = command.args
     if not args:
-        await message.reply(
-            "❗ Формат команды: `/assign <номер_задачи> @username`\n"
-            "Пример: `/assign 2 @alex`\n"
-            "Или ответьте этой командой на сообщение коллеги в группе!",
-            parse_mode="Markdown",
-        )
+        await message.reply("❗ Формат: `/assign <номер_задачи> @username`")
         return
 
     parts = args.strip().split(maxsplit=1)
     if not parts[0].isdigit():
-        await message.reply("❗ Первый параметр должен быть номером задачи. Пример: `/assign 2 @alex`")
+        await message.reply("❗ Первый аргумент должен быть номером задачи. Пример: `/assign 1 @alex`")
         return
 
     task_id = int(parts[0])
@@ -770,198 +615,167 @@ async def cmd_assign(message: types.Message, command: CommandObject):
     elif message.reply_to_message and message.reply_to_message.from_user:
         u = message.reply_to_message.from_user
         new_assignee = f"@{u.username}" if u.username else u.full_name
-    else:
-        await message.reply(
-            "❗ Укажите ответственного: `/assign {task_id} @username` или сделайте reply на сообщение человека."
-        )
+
+    if not new_assignee:
+        await message.reply("❗ Укажите юзернейм: `/assign {task_id} @username`")
         return
 
     db_assign_task(task_id, new_assignee)
-
-    rec_tag = "🔄 (постоянная задача)" if task["is_recurring"] else ""
     await message.answer(
-        f"👤 **Ответственный за задачу #{task_id} изменен!** {rec_tag}\n"
+        f"👤 **Ответственный за задачу #{task_id} изменен!**\n"
         f"📌 *{task['text']}*\n"
-        f"Новый исполнитель: **{new_assignee}**",
+        f"Новый ответственный: **{new_assignee}**",
         parse_mode="Markdown",
     )
 
 
-@dp.message(Command("tasks", "list"))
-async def cmd_tasks(message: types.Message):
-    tasks = db_get_active_tasks(message.chat.id)
+# ============================================================================
+# ОБРАБОТЧИКИ CALLBACK КНОПОК
+# ============================================================================
 
-    if not tasks:
-        await message.answer("🎉 **Все задачи выполнены! Открытых задач нет.**", parse_mode="Markdown")
-        return
-
-    lines = [f"📋 **Список открытых задач ({len(tasks)}):**\n"]
-
-    for t in tasks:
-        rec_icon = "🔄 " if t["is_recurring"] else ""
-        if t["is_recurring"] and t["recurrence_rule"]:
-            rem_text = f"⏰ {format_recurrence_rule(t['recurrence_rule'])} (ближайшее: {format_dt(t['remind_at'])})"
-        else:
-            rem_text = f"⏰ {format_dt(t['remind_at'])}" if t['remind_at'] else "⏰ без срока"
-
-        who = f"👤 {t['assignee']}" if t['assignee'] else "👤 *не назначен*"
-        lines.append(f"• **#{t['id']}** {rec_icon}{t['text']}\n  └ {who} | {rem_text}")
-
-    lines.append("\n_Кнопки внизу — быстрое завершение. Сменить ответственного: `/assign <id> @user`_")
-    text = "\n".join(lines)
-    keyboard = make_task_list_keyboard(tasks, message.chat.id)
-
-    await message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
-
-
-@dp.message(Command("my"))
-async def cmd_my(message: types.Message):
-    username = message.from_user.username
-    tasks = db_get_my_tasks(message.chat.id, username)
-
-    if not tasks:
-        await message.answer("👍 **У вас нет открытых персональных задач!**", parse_mode="Markdown")
-        return
-
-    lines = [f"👤 **Ваши открытые задачи ({len(tasks)}):**\n"]
-    for t in tasks:
-        rec_icon = "🔄 " if t["is_recurring"] else ""
-        rem_text = f"⏰ {format_dt(t['remind_at'])}" if t['remind_at'] else "⏰ без срока"
-        lines.append(f"• **#{t['id']}** {rec_icon}{t['text']}\n  └ {rem_text}")
-
-    text = "\n".join(lines)
-    keyboard = make_task_list_keyboard(tasks, message.chat.id)
-    await message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
-
-
-@dp.message(Command("done"))
-async def cmd_done(message: types.Message, command: CommandObject):
-    if not command.args or not command.args.strip().isdigit():
-        await message.reply("❗ Укажите номер задачи. Пример: `/done 1`", parse_mode="Markdown")
-        return
-
-    task_id = int(command.args.strip())
+# 1) РАСКРЫТЬ ТАСКУ ПОЛНОСТЬЮ
+@dp.callback_query(F.data.startswith("view:"))
+async def callback_view_task(callback: types.CallbackQuery):
+    task_id = int(callback.data.split(":")[1])
     task = db_get_task(task_id)
 
     if not task:
-        await message.reply(f"❌ Задача #{task_id} не найдена.")
+        await callback.answer("Задача не найдена!", show_alert=True)
         return
 
-    if task["is_completed"]:
-        await message.reply(f"ℹ️ Задача #{task_id} уже была выполнена.")
-        return
+    who = f"**{task['assignee']}**" if task['assignee'] else "*не назначен*"
+    last_done = format_dt(task['completed_at']) if task['completed_at'] else "еще не выполнялась"
+    last_by = f"({task['completed_by']})" if task['completed_by'] else ""
 
-    user_name = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
-    success, is_recurring, next_run = db_complete_task(task_id, user_name)
+    text = (
+        f"📋 **Полная информация о задаче #{task['id']}:**\n\n"
+        f"📌 **Что делать:** {task['text']}\n"
+        f"👤 **Ответственный:** {who}\n"
+        f"🔁 **Периодичность:** {format_rule_desc(task['recurrence_rule'])}\n"
+        f"⏰ **Следующее напоминание:** {format_dt(task['remind_at'])}\n"
+        f"📅 **Создана:** {format_dt(task['created_at'])} (автор: {task['creator_name']})\n"
+        f"🏁 **Последний раз выполнена:** {last_done} {last_by}\n"
+    )
 
-    if not success:
-        await message.reply("Не удалось обновить задачу.")
-        return
-
-    if is_recurring and next_run:
-        next_formatted = format_dt(next_run.isoformat())
-        await message.answer(
-            f"✅ **Задача #{task_id} выполнена!**\n"
-            f"📌 *{task['text']}*\n"
-            f"Отметил: {user_name}\n\n"
-            f"🔄 *Это регулярная задача.* Следующее напоминание: **{next_formatted}**",
-            parse_mode="Markdown",
-        )
-    else:
-        await message.answer(
-            f"✅ **Задача #{task_id} выполнена!**\n"
-            f"📌 *{task['text']}*\n"
-            f"Отметил: {user_name}",
-            parse_mode="Markdown",
-        )
+    await callback.answer()
+    keyboard = make_task_detail_keyboard(task_id)
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
-@dp.message(Command("del", "delete"))
-async def cmd_del(message: types.Message, command: CommandObject):
-    if not command.args or not command.args.strip().isdigit():
-        await message.reply("❗ Укажите номер задачи. Пример: `/del 1`", parse_mode="Markdown")
-        return
-
-    task_id = int(command.args.strip())
+# 2) УДАЛИТЬ ТАСКУ
+@dp.callback_query(F.data.startswith("del:"))
+async def callback_delete_task(callback: types.CallbackQuery):
+    task_id = int(callback.data.split(":")[1])
     task = db_get_task(task_id)
 
     if not task:
-        await message.reply(f"❌ Задача #{task_id} не найдена.")
+        await callback.answer("Задача не найдена!", show_alert=True)
         return
 
     db_delete_task(task_id)
-    rec_note = " (постоянная задача)" if task["is_recurring"] else ""
-    await message.answer(f"🗑 **Задача #{task_id} удалена{rec_note}.**\n📌 *{task['text']}*", parse_mode="Markdown")
+    await callback.answer(f"🗑 Задача #{task_id} удалена!", show_alert=True)
 
-
-@dp.message(Command("remind"))
-async def cmd_remind(message: types.Message, command: CommandObject):
-    args = command.args
-    if not args:
-        await message.reply(
-            "❗ Формат: `/remind <номер_задачи> <время>`\n"
-            "Пример: `/remind 1 через 2 часа` или `/remind 1 завтра 10:00`",
+    # Обновляем список задач
+    tasks = db_get_all_tasks(callback.message.chat.id)
+    if not tasks:
+        await callback.message.edit_text(
+            "🎉 **Список задач пуст.**\n"
+            "Создайте новую задачу: `/task Пропылесосить каждую субботу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
 
-    parts = args.strip().split(maxsplit=1)
-    if not parts[0].isdigit() or len(parts) < 2:
-        await message.reply(
-            "❗ Укажите корректный номер задачи и время.\n"
-            "Пример: `/remind 2 через 1 час`",
-            parse_mode="Markdown",
-        )
-        return
+    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
+    for t in tasks:
+        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
+        rule_desc = format_rule_desc(t['recurrence_rule'])
+        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
 
-    task_id = int(parts[0])
+    lines.append(
+        "\n_Кнопки в каждой строке:_\n"
+        "📖 — раскрыть задачу полностью\n"
+        "🗑 — удалить\n"
+        "👤 — сменить ответственного"
+    )
+
+    text = "\n".join(lines)
+    keyboard = make_tasks_keyboard(tasks)
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+
+
+# 3) ПОМЕНЯТЬ ОТВЕТСТВЕННОГО
+@dp.callback_query(F.data.startswith("change_assignee:"))
+async def callback_change_assignee_menu(callback: types.CallbackQuery, state: FSMContext):
+    task_id = int(callback.data.split(":")[1])
     task = db_get_task(task_id)
+
     if not task:
-        await message.reply(f"❌ Задача #{task_id} не найдена.")
+        await callback.answer("Задача не найдена!", show_alert=True)
         return
 
-    now = datetime.now(BOT_TZ)
-    parsed = parse_datetime_russian(parts[1], now)
-    if not parsed or not parsed[1]:
-        await message.reply(
-            "❗ Не удалось распознать время.\n"
-            "Попробуйте формат: `через 1 час`, `завтра 12:00`, `15.10 18:00`.",
-            parse_mode="Markdown",
-        )
-        return
+    await state.set_state(TaskAssignState.waiting_for_assignee)
+    await state.update_data(task_id=task_id, message_id=callback.message.message_id)
 
-    new_time = parsed[1]
-    db_update_remind(task_id, new_time)
-
-    await message.answer(
-        f"⏰ **Напоминание для задачи #{task_id} установлено!**\n"
+    who = task['assignee'] if task['assignee'] else "не назначен"
+    text = (
+        f"👤 **Смена ответственного за задачу #{task_id}**\n"
         f"📌 *{task['text']}*\n"
-        f"Новое время: **{format_dt(new_time.isoformat())}**",
+        f"Текущий исполнитель: **{who}**\n\n"
+        f"Нажмите кнопку ниже, чтобы взять на себя, либо отправьте `@username` в чат ответом:"
+    )
+
+    await callback.answer()
+    keyboard = make_assignee_keyboard(task_id)
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+
+
+@dp.callback_query(F.data.startswith("take_me:"))
+async def callback_take_me(callback: types.CallbackQuery, state: FSMContext):
+    task_id = int(callback.data.split(":")[1])
+    task = db_get_task(task_id)
+
+    if not task:
+        await callback.answer("Задача не найдена!", show_alert=True)
+        return
+
+    user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
+    db_assign_task(task_id, user_name)
+    await state.clear()
+
+    await callback.answer("👤 Вы назначены ответственным!")
+    await callback.message.edit_text(
+        f"👤 **Ответственный за задачу #{task_id} обновлен!**\n"
+        f"📌 *{task['text']}*\n"
+        f"Исполнитель: **{user_name}**",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🔙 К списку всех задач", callback_data="refresh_tasks")]]
+        ),
         parse_mode="Markdown",
     )
 
 
-@dp.message(Command("completed"))
-async def cmd_completed(message: types.Message):
-    tasks = db_get_recent_completed(message.chat.id, limit=5)
-    if not tasks:
-        await message.answer("ℹ️ Выполненных задач пока нет.")
-        return
+@dp.message(TaskAssignState.waiting_for_assignee)
+async def message_waiting_assignee(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    task_id = data.get("task_id")
+    await state.clear()
 
-    lines = ["🏁 **Последние выполненные задачи:**\n"]
-    for t in tasks:
-        done_time = format_dt(t["completed_at"])
-        by = f"({t['completed_by']})" if t["completed_by"] else ""
-        rec_tag = " 🔄" if t["is_recurring"] else ""
-        lines.append(f"• ✅ **#{t['id']}**{rec_tag} {t['text']} {by}\n  └ завершено: {done_time}")
+    raw_user = message.text.strip()
+    if not raw_user.startswith("@"):
+        raw_user = f"@{raw_user}"
 
-    await message.answer("\n".join(lines), parse_mode="Markdown")
+    db_assign_task(task_id, raw_user)
+    task = db_get_task(task_id)
+    task_name = task["text"] if task else f"#{task_id}"
+
+    await message.reply(
+        f"👤 **Ответственный за задачу #{task_id} изменен на {raw_user}!**\n"
+        f"📌 *{task_name}*",
+        parse_mode="Markdown",
+    )
 
 
-# ============================================================================
-# ОБРАБОТКА CALLBACK КНОПОК
-# ============================================================================
-
+# ОТМЕТИТЬ ВЫПОЛНЕННОЙ
 @dp.callback_query(F.data.startswith("done:"))
 async def callback_done(callback: types.CallbackQuery):
     task_id = int(callback.data.split(":")[1])
@@ -972,143 +786,56 @@ async def callback_done(callback: types.CallbackQuery):
         return
 
     user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
-    success, is_recurring, next_run = db_complete_task(task_id, user_name)
+    success, next_run = db_complete_task(task_id, user_name)
 
     if not success:
-        await callback.answer("Задача уже закрыта.")
+        await callback.answer("Не удалось обновить задачу.")
         return
 
     await callback.answer("✅ Задача выполнена!")
-    if is_recurring and next_run:
-        await callback.message.edit_text(
-            f"✅ **Задача #{task_id} выполнена!**\n"
-            f"📌 *{task['text']}*\n"
-            f"Исполнитель: {user_name}\n\n"
-            f"🔄 *Следующее повторение: {format_dt(next_run.isoformat())}*",
-            parse_mode="Markdown",
-        )
-    else:
-        await callback.message.edit_text(
-            f"✅ **Задача #{task_id} выполнена!**\n"
-            f"📌 *{task['text']}*\n"
-            f"Исполнитель: {user_name}",
-            parse_mode="Markdown",
-        )
-
-
-@dp.callback_query(F.data.startswith("rem_done:"))
-async def callback_rem_done(callback: types.CallbackQuery):
-    task_id = int(callback.data.split(":")[1])
-    task = db_get_task(task_id)
-
-    if not task:
-        await callback.answer("Задача не найдена!", show_alert=True)
-        return
-
-    user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
-    success, is_recurring, next_run = db_complete_task(task_id, user_name)
-
-    if not success:
-        await callback.answer("Задача уже закрыта.")
-        return
-
-    await callback.answer("✅ Отлично! Задача закрыта.")
-    if is_recurring and next_run:
-        await callback.message.edit_text(
-            f"✅ **Задача #{task_id} выполнена!**\n"
-            f"📌 *{task['text']}*\n"
-            f"Закрыл: {user_name}\n\n"
-            f"🔄 *Следующее повторение: {format_dt(next_run.isoformat())}*",
-            parse_mode="Markdown",
-        )
-    else:
-        await callback.message.edit_text(
-            f"✅ **Задача #{task_id} выполнена!**\n"
-            f"📌 *{task['text']}*\n"
-            f"Закрыл: {user_name}",
-            parse_mode="Markdown",
-        )
-
-
-@dp.callback_query(F.data.startswith("take:"))
-async def callback_take(callback: types.CallbackQuery):
-    """Любой участник группы может в один клик взять задачу на себя."""
-    task_id = int(callback.data.split(":")[1])
-    task = db_get_task(task_id)
-
-    if not task:
-        await callback.answer("Задача не найдена!", show_alert=True)
-        return
-
-    user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
-    db_assign_task(task_id, user_name)
-
-    await callback.answer("👤 Вы назначены ответственным!")
-    await callback.message.answer(
-        f"👤 {user_name} взял задачу **#{task_id}** на себя!\n"
-        f"📌 *{task['text']}*",
-        parse_mode="Markdown",
-    )
-
-
-@dp.callback_query(F.data.startswith("snooze:"))
-async def callback_snooze(callback: types.CallbackQuery):
-    _, task_id_str, minutes_str = callback.data.split(":")
-    task_id = int(task_id_str)
-    minutes = int(minutes_str)
-
-    task = db_get_task(task_id)
-    if not task:
-        await callback.answer("Задача не найдена!", show_alert=True)
-        return
-
-    if task["is_completed"]:
-        await callback.answer("Задача уже закрыта.")
-        return
-
-    now = datetime.now(BOT_TZ)
-    new_remind_at = now + timedelta(minutes=minutes)
-    db_update_remind(task_id, new_remind_at)
-
-    snooze_label = (
-        f"{minutes} мин." if minutes < 60 else (f"{minutes // 60} ч." if minutes < 1440 else "1 день")
-    )
-    await callback.answer(f"⏰ Напоминание отложено на {snooze_label}")
-
-    user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
+    next_time_str = format_dt(next_run.isoformat()) if next_run else "—"
     await callback.message.edit_text(
-        f"⏰ **Напоминание по задаче #{task_id} перенесено** (+{snooze_label})\n"
+        f"✅ **Задача #{task_id} выполнена!**\n"
         f"📌 *{task['text']}*\n"
-        f"Новый срок: **{format_dt(new_remind_at.isoformat())}**\n"
-        f"Перенес: {user_name}",
+        f"Выполнил: **{user_name}**\n\n"
+        f"🔄 *Следующее повторение: {next_time_str}*",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🔙 К списку задач", callback_data="refresh_tasks")]]
+        ),
         parse_mode="Markdown",
     )
 
 
-@dp.callback_query(F.data.startswith("refresh:"))
-async def callback_refresh(callback: types.CallbackQuery):
-    chat_id = int(callback.data.split(":")[1])
-    tasks = db_get_active_tasks(chat_id)
+# КНОПКА "ОБНОВИТЬ СПИСОК"
+@dp.callback_query(F.data == "refresh_tasks")
+async def callback_refresh_tasks(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    tasks = db_get_all_tasks(callback.message.chat.id)
 
     if not tasks:
-        await callback.answer("Все задачи выполнены!")
-        await callback.message.edit_text("🎉 **Все задачи выполнены! Открытых задач нет.**", parse_mode="Markdown")
+        await callback.answer("Список задач пуст")
+        await callback.message.edit_text(
+            "ℹ️ **Список задач пуст.**\n"
+            "Создайте новую задачу: `/task Пропылесосить каждую субботу в 12:00 @alex`",
+            parse_mode="Markdown",
+        )
         return
 
-    lines = [f"📋 **Список открытых задач ({len(tasks)}):**\n"]
+    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
     for t in tasks:
-        rec_icon = "🔄 " if t["is_recurring"] else ""
-        if t["is_recurring"] and t["recurrence_rule"]:
-            rem_text = f"⏰ {format_recurrence_rule(t['recurrence_rule'])}"
-        else:
-            rem_text = f"⏰ {format_dt(t['remind_at'])}" if t['remind_at'] else "⏰ без срока"
+        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
+        rule_desc = format_rule_desc(t['recurrence_rule'])
+        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
 
-        who = f"👤 {t['assignee']}" if t['assignee'] else "👤 *не назначен*"
-        lines.append(f"• **#{t['id']}** {rec_icon}{t['text']}\n  └ {who} | {rem_text}")
+    lines.append(
+        "\n_Кнопки в каждой строке:_\n"
+        "📖 — раскрыть задачу полностью\n"
+        "🗑 — удалить\n"
+        "👤 — сменить ответственного"
+    )
 
-    lines.append("\n_Кнопки внизу — быстрое завершение. Сменить ответственного: `/assign <id> @user`_")
     text = "\n".join(lines)
-    keyboard = make_task_list_keyboard(tasks, chat_id)
+    keyboard = make_tasks_keyboard(tasks)
 
     try:
         await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
@@ -1118,33 +845,19 @@ async def callback_refresh(callback: types.CallbackQuery):
 
 
 # ============================================================================
-# РЕГИСТРАЦИЯ КОМАНД В МЕНЮ TELEGRAM (ПОДСКАЗКИ ПРИ ВВОДЕ "/")
+# РЕГИСТРАЦИЯ КОМАНД В ТЕЛЕГРАМ
 # ============================================================================
 
 async def setup_bot_commands(bot: Bot):
-    """
-    Регистрирует список команд в Telegram, чтобы при вводе '/'
-    в группах и личных чатах всплывало меню подсказок.
-    """
     commands = [
-        BotCommand(command="tasks", description="Список всех открытых задач"),
-        BotCommand(command="add", description="Добавить задачу: /add <текст>"),
-        BotCommand(command="repeat", description="Постоянная задача (еженедельно/ежедневно)"),
-        BotCommand(command="assign", description="Сменить ответственного: /assign <id> @user"),
-        BotCommand(command="done", description="Завершить задачу: /done <номер>"),
-        BotCommand(command="my", description="Мои задачи"),
-        BotCommand(command="remind", description="Перенести напоминание: /remind <id> <время>"),
-        BotCommand(command="del", description="Удалить задачу: /del <номер>"),
-        BotCommand(command="completed", description="История выполненных задач"),
-        BotCommand(command="help", description="Справка и примеры"),
+        BotCommand(command="tasks", description="Список задач (с 3 кнопками управления)"),
+        BotCommand(command="task", description="Создать постоянную задачу: /task <текст>"),
+        BotCommand(command="help", description="Справка по использованию"),
     ]
-
     try:
-        # Для личных сообщений
         await bot.set_my_commands(commands, scope=BotCommandScopeDefault())
-        # Для всех групп и супергрупп
         await bot.set_my_commands(commands, scope=BotCommandScopeAllGroupChats())
-        logger.info("Подсказки команд Telegram (меню '/') успешно зарегистрированы!")
+        logger.info("Подсказки команд Telegram зарегистрированы!")
     except Exception as e:
         logger.warning("Не удалось зарегистрировать подсказки команд: %s", e)
 
@@ -1154,9 +867,6 @@ async def setup_bot_commands(bot: Bot):
 # ============================================================================
 
 async def reminder_worker(bot: Bot):
-    """
-    Фоновая задача, проверяющая наступление дедлайнов и отправляющая напоминания в чат.
-    """
     logger.info("Фоновый воркер напоминаний запущен.")
     while True:
         try:
@@ -1168,19 +878,16 @@ async def reminder_worker(bot: Bot):
                 task_id = task["id"]
                 task_text = task["text"]
                 assignee = task["assignee"]
-                is_rec = task["is_recurring"]
-                rule_desc = format_recurrence_rule(task["recurrence_rule"])
+                rule_desc = format_rule_desc(task["recurrence_rule"])
 
                 assignee_tag = assignee if assignee else "Коллеги (не назначен)"
-                rec_header = "🔄 **ПОСТОЯННАЯ ЗАДАЧА**" if is_rec else "📋 **ЗАДАЧА**"
-                rule_line = f"🔁 Расписание: **{rule_desc}**\n" if is_rec else ""
 
                 text = (
-                    f"🔔 **НАПОМИНАНИЕ ПО ЗАДАЧЕ #{task_id}!**\n\n"
-                    f"{rec_header}: **{task_text}**\n"
+                    f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n\n"
+                    f"📌 **{task_text}**\n"
                     f"👤 Ответственный: **{assignee_tag}**\n"
-                    f"{rule_line}\n"
-                    f"_Отметьте выполнение, смените ответственного или отложите:_"
+                    f"🔁 Расписание: **{rule_desc}**\n\n"
+                    f"_Пожалуйста, отметьте выполнение после завершения:_"
                 )
 
                 keyboard = make_reminder_keyboard(task_id)
@@ -1229,10 +936,7 @@ async def main():
 
     bot = Bot(token=token)
 
-    # Регистрация всплывающего списка команд для меню "/"
     await setup_bot_commands(bot)
-
-    # Запуск фонового планировщика напоминаний
     asyncio.create_task(reminder_worker(bot))
 
     logger.info("Бот запускается... (Таймзона: %s)", BOT_TZ)

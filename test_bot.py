@@ -10,103 +10,99 @@ os.environ["TIMEZONE"] = "Europe/Moscow"
 
 import bot
 
-class TestBotLogic(unittest.TestCase):
+class TestBotRefactored(unittest.TestCase):
     def setUp(self):
         bot.DB_PATH = Path(test_dir.name) / f"test_{datetime.now().timestamp()}.db"
         bot.init_db()
         self.now = datetime(2026, 10, 4, 14, 0, 0, tzinfo=bot.BOT_TZ)  # Sunday 14:00
 
-    def test_database_crud(self):
+    def test_task_creation_and_lifecycle(self):
+        # 1. Add permanent recurring task
+        first_run = self.now + timedelta(days=6)  # next Saturday
         task_id = bot.db_add_task(
-            chat_id=12345,
-            text="Купить кофе",
-            assignee="@alex",
-            creator_id=999,
-            creator_name="@boss",
-            remind_at=self.now + timedelta(hours=2),
-        )
-        self.assertIsInstance(task_id, int)
-
-        task = bot.db_get_task(task_id)
-        self.assertIsNotNone(task)
-        self.assertEqual(task["text"], "Купить кофе")
-        self.assertEqual(task["assignee"], "@alex")
-        self.assertEqual(task["is_completed"], 0)
-
-        # Test changing assignee
-        bot.db_assign_task(task_id, "@maria")
-        task_updated = bot.db_get_task(task_id)
-        self.assertEqual(task_updated["assignee"], "@maria")
-
-        active = bot.db_get_active_tasks(12345)
-        self.assertEqual(len(active), 1)
-
-        ok, is_rec, next_run = bot.db_complete_task(task_id, "@maria")
-        self.assertTrue(ok)
-        self.assertFalse(is_rec)
-        self.assertIsNone(next_run)
-
-        task_completed = bot.db_get_task(task_id)
-        self.assertEqual(task_completed["is_completed"], 1)
-
-    def test_recurring_task_lifecycle(self):
-        # Add recurring weekly task on Saturday 12:00
-        # self.now is Sunday 2026-10-04 -> next Saturday is 2026-10-10 12:00
-        first_run = bot.calc_next_weekly(5, 12, 0, self.now)
-        task_id = bot.db_add_task(
-            chat_id=777,
+            chat_id=123,
             text="Пропылесосить",
             assignee="@alex",
             creator_id=1,
-            creator_name="@admin",
+            creator_name="@boss",
             remind_at=first_run,
-            is_recurring=1,
-            recurrence_rule="weekly:5:12:00",
+            recurrence_rule="weekly:5:12:00"
         )
+        self.assertIsInstance(task_id, int)
 
-        task = bot.db_get_task(task_id)
-        self.assertEqual(task["is_recurring"], 1)
-        self.assertEqual(task["recurrence_rule"], "weekly:5:12:00")
+        # 2. Get all tasks for /tasks
+        tasks = bot.db_get_all_tasks(123)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["text"], "Пропылесосить")
+        self.assertEqual(tasks[0]["assignee"], "@alex")
 
-        # When completed, it must NOT close completely, but advance to next week (+7 days)
-        ok, is_rec, next_run = bot.db_complete_task(task_id, "@alex")
-        self.assertTrue(ok)
-        self.assertTrue(is_rec)
+        # 3. Change assignee (3-я кнопка)
+        bot.db_assign_task(task_id, "@maria")
+        updated = bot.db_get_task(task_id)
+        self.assertEqual(updated["assignee"], "@maria")
+
+        # 4. Complete task (reschedules next run)
+        success, next_run = bot.db_complete_task(task_id, "@maria")
+        self.assertTrue(success)
         self.assertIsNotNone(next_run)
+        self.assertEqual(next_run.weekday(), 5)
 
-        # Task remains active (is_completed == 0)
-        task_after = bot.db_get_task(task_id)
-        self.assertEqual(task_after["is_completed"], 0)
-        self.assertEqual(task_after["is_reminded"], 0)
-        self.assertEqual(datetime.fromisoformat(task_after["remind_at"]).date(), (self.now + timedelta(days=6)).date())
+        # Task remains in active list because it is permanent
+        tasks_after_done = bot.db_get_all_tasks(123)
+        self.assertEqual(len(tasks_after_done), 1)
 
-    def test_parse_recurring_task_input(self):
-        # Case 1: recurring weekly on Saturday
-        raw = "Пропылесосить каждую субботу в 12:00 @alex"
-        text, assignee, rem, is_rec, rule = bot.parse_task_input(raw, self.now)
-        self.assertEqual(text, "Пропылесосить")
-        self.assertEqual(assignee, "@alex")
-        self.assertEqual(is_rec, 1)
-        self.assertEqual(rule, "weekly:5:12:00")
-        self.assertEqual(rem.weekday(), 5)
-        self.assertEqual(rem.hour, 12)
-        self.assertEqual(rem.minute, 0)
+        # 5. Delete task (2-я кнопка)
+        bot.db_delete_task(task_id)
+        self.assertEqual(len(bot.db_get_all_tasks(123)), 0)
 
-        # Case 2: recurring Monday
-        raw = "Вынести мусор каждый понедельник в 09:30"
-        text, assignee, rem, is_rec, rule = bot.parse_task_input(raw, self.now)
-        self.assertEqual(text, "Вынести мусор")
-        self.assertIsNone(assignee)
-        self.assertEqual(is_rec, 1)
-        self.assertEqual(rule, "weekly:0:09:30")
-        self.assertEqual(rem.weekday(), 0)
+    def test_keyboard_structure(self):
+        # Test that keyboard has exactly 3 buttons per task in each row
+        bot.db_add_task(
+            chat_id=999,
+            text="Задача 1",
+            assignee="@alex",
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="weekly:5:12:00"
+        )
+        bot.db_add_task(
+            chat_id=999,
+            text="Задача 2",
+            assignee="@ivan",
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="daily:18:00"
+        )
+        tasks = bot.db_get_all_tasks(999)
+        keyboard = bot.make_tasks_keyboard(tasks)
 
-    def test_parse_normal_task_input(self):
-        text, assignee, rem, is_rec, rule = bot.parse_task_input("купить хлеб завтра 15:00", self.now)
-        self.assertEqual(text, "купить хлеб")
-        self.assertEqual(is_rec, 0)
-        self.assertIsNone(rule)
-        self.assertEqual(rem.hour, 15)
+        # Row 1 (Task 1) -> 3 buttons
+        self.assertEqual(len(keyboard.inline_keyboard[0]), 3)
+        self.assertTrue(keyboard.inline_keyboard[0][0].callback_data.startswith("view:"))
+        self.assertTrue(keyboard.inline_keyboard[0][1].callback_data.startswith("del:"))
+        self.assertTrue(keyboard.inline_keyboard[0][2].callback_data.startswith("change_assignee:"))
+
+        # Row 2 (Task 2) -> 3 buttons
+        self.assertEqual(len(keyboard.inline_keyboard[1]), 3)
+
+    def test_parse_task_command_input(self):
+        # Parse Saturday weekly
+        raw1 = "Пропылесосить каждую субботу в 12:00 @alex"
+        text1, who1, rule1, run1 = bot.parse_task_command_input(raw1, self.now)
+        self.assertEqual(text1, "Пропылесосить")
+        self.assertEqual(who1, "@alex")
+        self.assertEqual(rule1, "weekly:5:12:00")
+        self.assertEqual(run1.weekday(), 5)
+        self.assertEqual(run1.hour, 12)
+
+        # Parse every 3 days
+        raw2 = "Полить цветы каждые 3 дня @masha"
+        text2, who2, rule2, run2 = bot.parse_task_command_input(raw2, self.now)
+        self.assertEqual(text2, "Полить цветы")
+        self.assertEqual(who2, "@masha")
+        self.assertEqual(rule2, "every_days:3:12:00")
 
 if __name__ == "__main__":
     unittest.main()
