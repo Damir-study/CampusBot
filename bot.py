@@ -1,6 +1,6 @@
 """
 Telegram Task & Reminder Bot for Groups
-Управление постоянными регулярными задачами.
+Управление постоянными регулярными задачами и циклической ротацией ответственных.
 Запуск одним файлом: python bot.py
 """
 
@@ -19,8 +19,6 @@ import zoneinfo
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command, CommandObject
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -102,9 +100,91 @@ def init_db():
                 recurrence_rule TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chat_members (
+                chat_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                order_idx INTEGER DEFAULT 0,
+                PRIMARY KEY (chat_id, username)
+            )
+        """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chat ON tasks (chat_id, is_completed)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders ON tasks (is_reminded, remind_at)")
     logger.info("База данных готова к работе: %s", DB_PATH.resolve())
+
+
+def db_register_member(chat_id: int, username: str):
+    """Регистрирует участника группы для последующей ротации."""
+    if not username:
+        return
+    username = username.strip()
+    if not username.startswith("@") and " " not in username:
+        username = f"@{username}"
+
+    with db_session() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT order_idx FROM chat_members WHERE chat_id = ? AND username = ?", (chat_id, username))
+        if not cur.fetchone():
+            cur.execute("SELECT COALESCE(MAX(order_idx), -1) as max_idx FROM chat_members WHERE chat_id = ?", (chat_id,))
+            max_idx = cur.fetchone()["max_idx"]
+            cur.execute(
+                "INSERT OR IGNORE INTO chat_members (chat_id, username, order_idx) VALUES (?, ?, ?)",
+                (chat_id, username, max_idx + 1),
+            )
+
+
+def db_set_chat_members(chat_id: int, members: list[str]):
+    """Устанавливает точный порядок участников для ротации."""
+    with db_session() as conn:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM chat_members WHERE chat_id = ?", (chat_id,))
+        for idx, m in enumerate(members):
+            tag = m.strip()
+            if not tag.startswith("@") and " " not in tag:
+                tag = f"@{tag}"
+            cur.execute(
+                "INSERT INTO chat_members (chat_id, username, order_idx) VALUES (?, ?, ?)",
+                (chat_id, tag, idx),
+            )
+
+
+def db_get_chat_members(chat_id: int) -> list[str]:
+    """Возвращает список участников группы в порядке ротации."""
+    with db_session() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT username FROM chat_members WHERE chat_id = ? ORDER BY order_idx ASC", (chat_id,))
+        return [row["username"] for row in cur.fetchall()]
+
+
+def db_rotate_task_assignee(task_id: int) -> Tuple[bool, Optional[str], Optional[str]]:
+    """
+    Автоматически переключает ответственного на следующего участника по кругу.
+    Возвращает (success, old_assignee, new_assignee).
+    """
+    task = db_get_task(task_id)
+    if not task:
+        return False, None, None
+
+    chat_id = task["chat_id"]
+    members = db_get_chat_members(chat_id)
+
+    # Если в списке еще нет участников, но у задачи есть ответственный — добавляем его
+    if not members and task["assignee"]:
+        db_register_member(chat_id, task["assignee"])
+        members = [task["assignee"]]
+
+    if not members:
+        return False, None, None
+
+    curr = task["assignee"]
+    if curr in members:
+        idx = members.index(curr)
+        next_member = members[(idx + 1) % len(members)]
+    else:
+        next_member = members[0]
+
+    db_assign_task(task_id, next_member)
+    return True, curr, next_member
 
 
 def db_add_task(
@@ -118,6 +198,10 @@ def db_add_task(
 ) -> int:
     now_iso = datetime.now(BOT_TZ).isoformat()
     remind_iso = remind_at.isoformat()
+
+    # Регистрируем ответственного в базу ротации, если он задан
+    if assignee:
+        db_register_member(chat_id, assignee)
 
     with db_session() as conn:
         cur = conn.cursor()
@@ -273,13 +357,12 @@ def calc_next_run(rule: str, now: datetime) -> datetime:
 
 def parse_periodicity(text: str, now: datetime) -> Optional[Tuple[str, str, datetime]]:
     """
-    Распознает периодичность выполнения:
-    - каждую субботу в 12:00
+    Распознает периодичность:
+    - каждую пятницу в 12 00 / 12:00 / 12.00 / в 12
     - каждый понедельник 09:30
     - каждый день в 18:00
     - каждые 3 дня / каждые 12 часов
     """
-    # 1. 'каждый/ую/ое <день> [в] HH:MM'
     p1 = (
         r'\bкажд(?:ый|ую|ое|ые)\s+'
         r'(день|понедельник|пн|вторник|вт|среду|среда|ср|четверг|чт|пятницу|пятница|пт|субботу|суббота|сб|воскресенье|вс)'
@@ -307,7 +390,6 @@ def parse_periodicity(text: str, now: datetime) -> Optional[Tuple[str, str, date
             first_run = candidate + timedelta(days=days_ahead)
             return clean, rule, first_run
 
-    # 2. 'каждые N дней / часов'
     p2 = r'\bкаждые\s+(\d+)\s*(дн(?:я|ей)?|ч(?:ас(?:а|ов)?)?)\b'
     m2 = re.search(p2, text, re.IGNORECASE)
     if m2:
@@ -330,10 +412,6 @@ def parse_task_command_input(
     now: datetime,
     reply_user: Optional[types.User] = None,
 ) -> Tuple[str, Optional[str], Optional[str], Optional[datetime]]:
-    """
-    Разбирает аргументы команды /task.
-    Возвращает (очищенный_текст, assignee, rule, first_run).
-    """
     text = raw.strip()
     assignee = None
 
@@ -375,23 +453,15 @@ def format_dt(iso_str: Optional[str]) -> str:
 
 
 # ============================================================================
-# FSM СОСТОЯНИЯ ДЛЯ СМЕНЫ ОТВЕТСТВЕННОГО
-# ============================================================================
-
-class TaskAssignState(StatesGroup):
-    waiting_for_assignee = State()
-
-
-# ============================================================================
 # КЛАВИАТУРЫ
 # ============================================================================
 
 def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
     """
-    Для каждой задачи формирует ровно 3 кнопки в одной строке:
+    В каждой строке ровно 3 кнопки:
     1) Раскрыть таску полностью (📖)
     2) Удалить ее (🗑)
-    3) Поменять ответственного за нее (👤)
+    3) Поменять ответственного на следующего по кругу (👤)
     """
     rows = []
     for t in tasks:
@@ -399,7 +469,7 @@ def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
         row = [
             InlineKeyboardButton(text=f"📖 #{tid}", callback_data=f"view:{tid}"),
             InlineKeyboardButton(text=f"🗑 #{tid}", callback_data=f"del:{tid}"),
-            InlineKeyboardButton(text=f"👤 #{tid}", callback_data=f"change_assignee:{tid}"),
+            InlineKeyboardButton(text=f"👤 #{tid}", callback_data=f"rotate:{tid}"),
         ]
         rows.append(row)
 
@@ -410,13 +480,12 @@ def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
 
 
 def make_task_detail_keyboard(task_id: int) -> InlineKeyboardMarkup:
-    """Кнопки в подробном просмотре задачи."""
     buttons = [
         [
             InlineKeyboardButton(text="✅ Отметить выполненной", callback_data=f"done:{task_id}"),
         ],
         [
-            InlineKeyboardButton(text="👤 Поменять ответственного", callback_data=f"change_assignee:{task_id}"),
+            InlineKeyboardButton(text="👤 Сменить на следующего", callback_data=f"rotate_detail:{task_id}"),
             InlineKeyboardButton(text="🗑 Удалить задачу", callback_data=f"del:{task_id}"),
         ],
         [
@@ -426,25 +495,11 @@ def make_task_detail_keyboard(task_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def make_assignee_keyboard(task_id: int) -> InlineKeyboardMarkup:
-    """Кнопки при выборе смены ответственного."""
-    buttons = [
-        [
-            InlineKeyboardButton(text="✋ Назначить меня", callback_data=f"take_me:{task_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="🔙 Назад к списку", callback_data="refresh_tasks"),
-        ],
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
 def make_reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
-    """Кнопки под сработавшим напоминанием."""
     buttons = [
         [
             InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
-            InlineKeyboardButton(text="👤 Сменить ответственного", callback_data=f"change_assignee:{task_id}"),
+            InlineKeyboardButton(text="👤 Сменить на следующего", callback_data=f"rotate_rem:{task_id}"),
         ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -457,18 +512,27 @@ def make_reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
 dp = Dispatcher()
 
 
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
+async def track_group_members(message: types.Message):
+    """Автоматически запоминает участников группы при любом сообщении."""
+    if message.from_user and not message.from_user.is_bot:
+        tag = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
+        db_register_member(message.chat.id, tag)
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     greeting = (
         "👋 **Бот для управления постоянными задачами в группе!**\n\n"
-        "📌 **Доступные команды:**\n"
-        "• `/tasks` — список всех задач с кнопками управления\n"
+        "📌 **Основные команды:**\n"
+        "• `/tasks` — список всех задач с 3 кнопками управления\n"
         "• `/task <текст> <периодичность> [@ответственный]` — создать постоянную задачу\n"
-        "• `/help` — примеры и помощь\n\n"
-        "В списке `/tasks` под каждой задачей ровно 3 кнопки:\n"
+        "• `/members @alex @ivan @masha` — настроить порядок ротации троих участников\n"
+        "• `/help` — примеры и справка\n\n"
+        "В списке `/tasks` для каждой задачи:\n"
         "1️⃣ **📖** — раскрыть задачу полностью\n"
         "2️⃣ **🗑** — удалить задачу\n"
-        "3️⃣ **👤** — поменять ответственного"
+        "3️⃣ **👤** — **переключить на следующего человека по кругу в 1 клик!**"
     )
     await message.answer(greeting, parse_mode="Markdown")
 
@@ -476,21 +540,65 @@ async def cmd_start(message: types.Message):
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
     help_text = (
-        "📖 **Как создавать постоянные задачи (`/task`):**\n\n"
-        "Каждая задача должна выполняться регулярно определенным человеком.\n\n"
-        "**Примеры:**\n"
-        "• `/task Пропылесосить каждую субботу в 12:00 @alex`\n"
+        "📖 **Гайд по использованию:**\n\n"
+        "1️⃣ **Создание задачи (`/task`):**\n"
+        "• `/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
         "• `/task Вынести мусор каждый понедельник в 09:30 @ivan`\n"
-        "• `/task Полить цветы каждую среду в 18:00 @masha`\n"
-        "• `/task Дежурство по кухне каждый день в 20:00 @alex`\n"
-        "• `/task Проверить запасы каждые 3 дня @ivan`\n\n"
-        "**Команда `/tasks`:**\n"
-        "Выводит список задач. В каждой строке 3 кнопки:\n"
-        "• `📖 #ID` — открыть задачу со всеми деталями\n"
-        "• `🗑 #ID` — удалить задачу\n"
-        "• `👤 #ID` — сменить ответственного (или нажать «Назначить меня»)"
+        "• `/task Полить цветы каждую среду в 18:00 @masha`\n\n"
+        "2️⃣ **Циклическая ротация участников:**\n"
+        "Задайте троих участников командой:\n"
+        "`/members @alex @ivan @masha`\n\n"
+        "После этого при каждом нажатии на кнопку **`👤`** (в `/tasks` или под напоминанием) "
+        "ответственный **автоматически меняется на следующего по кругу**!\n\n"
+        "3️⃣ **Управление (`/tasks`):**\n"
+        "• `📖` — открыть задачу со всеми подробностями\n"
+        "• `🗑` — удалить задачу\n"
+        "• `👤` — переключить на следующего человека"
     )
     await message.answer(help_text, parse_mode="Markdown")
+
+
+@dp.message(Command("members", "team"))
+async def cmd_members(message: types.Message, command: CommandObject):
+    """Настройка или просмотр списка участников для ротации."""
+    args = command.args
+    chat_id = message.chat.id
+
+    if args:
+        # Извлекаем всех указанных пользователей
+        found = re.findall(r'@?[a-zA-Z0-9_]{3,32}', args)
+        if not found:
+            await message.reply("❗ Укажите юзернеймы участников. Пример: `/members @alex @ivan @masha`", parse_mode="Markdown")
+            return
+
+        db_set_chat_members(chat_id, found)
+        members_str = "\n".join([f"{i + 1}. {m if m.startswith('@') else '@' + m}" for i, m in enumerate(found)])
+        await message.answer(
+            f"👥 **Участники для круговой ротации успешно настроены!**\n\n"
+            f"{members_str}\n\n"
+            f"💡 *Теперь кнопка 👤 у задач будет циклически переключать ответственного в этом порядке.*",
+            parse_mode="Markdown",
+        )
+        return
+
+    # Если без аргументов — показываем текущих
+    members = db_get_chat_members(chat_id)
+    if not members:
+        await message.answer(
+            "ℹ️ Список участников группы пока пуст.\n"
+            "Задайте порядок ротации командой:\n"
+            "`/members @alex @ivan @masha`",
+            parse_mode="Markdown",
+        )
+        return
+
+    members_str = "\n".join([f"{i + 1}. {m}" for i, m in enumerate(members)])
+    await message.answer(
+        f"👥 **Текущий порядок ротации участников ({len(members)}):**\n\n"
+        f"{members_str}\n\n"
+        f"Для изменения порядка напишите: `/members @alex @ivan @masha`",
+        parse_mode="Markdown",
+    )
 
 
 @dp.message(Command("task"))
@@ -500,7 +608,7 @@ async def cmd_task(message: types.Message, command: CommandObject):
         await message.reply(
             "❗ Укажите, что нужно делать, как часто и кто ответственный.\n\n"
             "**Пример:**\n"
-            "`/task Пропылесосить каждую субботу в 12:00 @alex`",
+            "`/task Пропылесосить каждую пятницу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
@@ -518,11 +626,10 @@ async def cmd_task(message: types.Message, command: CommandObject):
         await message.reply(
             "❗ Укажите периодичность задачи!\n\n"
             "**Примеры:**\n"
-            "• `каждую субботу в 12:00`\n"
+            "• `каждую пятницу в 12:00` (или `каждую пятницу в 12 00`)\n"
             "• `каждый понедельник 09:30`\n"
-            "• `каждый день в 19:00`\n"
-            "• `каждые 3 дня`\n\n"
-            "Попробуйте: `/task Пропылесосить каждую субботу в 12:00 @alex`",
+            "• `каждый день в 19:00`\n\n"
+            "Попробуйте: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
@@ -565,7 +672,7 @@ async def cmd_tasks(message: types.Message):
     if not tasks:
         await message.answer(
             "ℹ️ **Список задач пуст.**\n"
-            "Создайте новую постоянную задачу: `/task Пропылесосить каждую субботу в 12:00 @alex`",
+            "Создайте новую задачу: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
@@ -580,53 +687,12 @@ async def cmd_tasks(message: types.Message):
         "\n_Кнопки в каждой строке:_\n"
         "📖 — раскрыть задачу полностью\n"
         "🗑 — удалить\n"
-        "👤 — поменять ответственного"
+        "👤 — переключить на следующего человека"
     )
 
     text = "\n".join(lines)
     keyboard = make_tasks_keyboard(tasks)
     await message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
-
-
-@dp.message(Command("assign"))
-async def cmd_assign(message: types.Message, command: CommandObject):
-    """Смена ответственного через команду: /assign <id> @username"""
-    args = command.args
-    if not args:
-        await message.reply("❗ Формат: `/assign <номер_задачи> @username`")
-        return
-
-    parts = args.strip().split(maxsplit=1)
-    if not parts[0].isdigit():
-        await message.reply("❗ Первый аргумент должен быть номером задачи. Пример: `/assign 1 @alex`")
-        return
-
-    task_id = int(parts[0])
-    task = db_get_task(task_id)
-    if not task:
-        await message.reply(f"❌ Задача #{task_id} не найдена.")
-        return
-
-    new_assignee = None
-    if len(parts) >= 2:
-        new_assignee = parts[1].strip()
-        if not new_assignee.startswith("@"):
-            new_assignee = f"@{new_assignee}"
-    elif message.reply_to_message and message.reply_to_message.from_user:
-        u = message.reply_to_message.from_user
-        new_assignee = f"@{u.username}" if u.username else u.full_name
-
-    if not new_assignee:
-        await message.reply("❗ Укажите юзернейм: `/assign {task_id} @username`")
-        return
-
-    db_assign_task(task_id, new_assignee)
-    await message.answer(
-        f"👤 **Ответственный за задачу #{task_id} изменен!**\n"
-        f"📌 *{task['text']}*\n"
-        f"Новый ответственный: **{new_assignee}**",
-        parse_mode="Markdown",
-    )
 
 
 # ============================================================================
@@ -675,12 +741,11 @@ async def callback_delete_task(callback: types.CallbackQuery):
     db_delete_task(task_id)
     await callback.answer(f"🗑 Задача #{task_id} удалена!", show_alert=True)
 
-    # Обновляем список задач
     tasks = db_get_all_tasks(callback.message.chat.id)
     if not tasks:
         await callback.message.edit_text(
             "🎉 **Список задач пуст.**\n"
-            "Создайте новую задачу: `/task Пропылесосить каждую субботу в 12:00 @alex`",
+            "Создайте новую задачу: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
@@ -695,7 +760,7 @@ async def callback_delete_task(callback: types.CallbackQuery):
         "\n_Кнопки в каждой строке:_\n"
         "📖 — раскрыть задачу полностью\n"
         "🗑 — удалить\n"
-        "👤 — сменить ответственного"
+        "👤 — переключить на следующего человека"
     )
 
     text = "\n".join(lines)
@@ -703,76 +768,106 @@ async def callback_delete_task(callback: types.CallbackQuery):
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
-# 3) ПОМЕНЯТЬ ОТВЕТСТВЕННОГО
-@dp.callback_query(F.data.startswith("change_assignee:"))
-async def callback_change_assignee_menu(callback: types.CallbackQuery, state: FSMContext):
+# 3) ПОМЕНЯТЬ ОТВЕТСТВЕННОГО АВТОМАТИЧЕСКИ ПО КРУГУ (ИЗ СПИСКА /tasks)
+@dp.callback_query(F.data.startswith("rotate:"))
+async def callback_rotate_assignee_list(callback: types.CallbackQuery):
     task_id = int(callback.data.split(":")[1])
-    task = db_get_task(task_id)
+    success, old_who, new_who = db_rotate_task_assignee(task_id)
 
-    if not task:
-        await callback.answer("Задача не найдена!", show_alert=True)
+    if not success:
+        await callback.answer(
+            "❗ Участники группы не настроены.\n"
+            "Задайте их командой: /members @alex @ivan @masha",
+            show_alert=True,
+        )
         return
 
-    await state.set_state(TaskAssignState.waiting_for_assignee)
-    await state.update_data(task_id=task_id, message_id=callback.message.message_id)
+    await callback.answer(f"👤 Ответственный: {new_who}")
 
-    who = task['assignee'] if task['assignee'] else "не назначен"
-    text = (
-        f"👤 **Смена ответственного за задачу #{task_id}**\n"
-        f"📌 *{task['text']}*\n"
-        f"Текущий исполнитель: **{who}**\n\n"
-        f"Нажмите кнопку ниже, чтобы взять на себя, либо отправьте `@username` в чат ответом:"
+    # Мгновенно обновляем список задач на экране
+    tasks = db_get_all_tasks(callback.message.chat.id)
+    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
+    for t in tasks:
+        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
+        rule_desc = format_rule_desc(t['recurrence_rule'])
+        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
+
+    lines.append(
+        "\n_Кнопки в каждой строке:_\n"
+        "📖 — раскрыть задачу полностью\n"
+        "🗑 — удалить\n"
+        "👤 — переключить на следующего человека"
     )
 
-    await callback.answer()
-    keyboard = make_assignee_keyboard(task_id)
+    text = "\n".join(lines)
+    keyboard = make_tasks_keyboard(tasks)
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    except Exception:
+        pass
+
+
+# СМЕНА В ПОДРОБНОМ ВИДЕ
+@dp.callback_query(F.data.startswith("rotate_detail:"))
+async def callback_rotate_assignee_detail(callback: types.CallbackQuery):
+    task_id = int(callback.data.split(":")[1])
+    success, old_who, new_who = db_rotate_task_assignee(task_id)
+
+    if not success:
+        await callback.answer(
+            "❗ Участники группы не настроены.\n"
+            "Задайте их командой: /members @alex @ivan @masha",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer(f"👤 Назначен {new_who}!")
+    task = db_get_task(task_id)
+
+    who = f"**{task['assignee']}**" if task['assignee'] else "*не назначен*"
+    last_done = format_dt(task['completed_at']) if task['completed_at'] else "еще не выполнялась"
+    last_by = f"({task['completed_by']})" if task['completed_by'] else ""
+
+    text = (
+        f"📋 **Полная информация о задаче #{task['id']}:**\n\n"
+        f"📌 **Что делать:** {task['text']}\n"
+        f"👤 **Ответственный:** {who}\n"
+        f"🔁 **Периодичность:** {format_rule_desc(task['recurrence_rule'])}\n"
+        f"⏰ **Следующее напоминание:** {format_dt(task['remind_at'])}\n"
+        f"📅 **Создана:** {format_dt(task['created_at'])} (автор: {task['creator_name']})\n"
+        f"🏁 **Последний раз выполнена:** {last_done} {last_by}\n"
+    )
+    keyboard = make_task_detail_keyboard(task_id)
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
-@dp.callback_query(F.data.startswith("take_me:"))
-async def callback_take_me(callback: types.CallbackQuery, state: FSMContext):
+# СМЕНА ПОД НАПОМИНАНИЕМ
+@dp.callback_query(F.data.startswith("rotate_rem:"))
+async def callback_rotate_assignee_reminder(callback: types.CallbackQuery):
     task_id = int(callback.data.split(":")[1])
-    task = db_get_task(task_id)
+    success, old_who, new_who = db_rotate_task_assignee(task_id)
 
-    if not task:
-        await callback.answer("Задача не найдена!", show_alert=True)
+    if not success:
+        await callback.answer(
+            "❗ Участники не настроены.\n"
+            "Задайте их: /members @alex @ivan @masha",
+            show_alert=True,
+        )
         return
 
-    user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
-    db_assign_task(task_id, user_name)
-    await state.clear()
-
-    await callback.answer("👤 Вы назначены ответственным!")
-    await callback.message.edit_text(
-        f"👤 **Ответственный за задачу #{task_id} обновлен!**\n"
-        f"📌 *{task['text']}*\n"
-        f"Исполнитель: **{user_name}**",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="🔙 К списку всех задач", callback_data="refresh_tasks")]]
-        ),
-        parse_mode="Markdown",
-    )
-
-
-@dp.message(TaskAssignState.waiting_for_assignee)
-async def message_waiting_assignee(message: types.Message, state: FSMContext):
-    data = await state.get_data()
-    task_id = data.get("task_id")
-    await state.clear()
-
-    raw_user = message.text.strip()
-    if not raw_user.startswith("@"):
-        raw_user = f"@{raw_user}"
-
-    db_assign_task(task_id, raw_user)
     task = db_get_task(task_id)
-    task_name = task["text"] if task else f"#{task_id}"
+    rule_desc = format_rule_desc(task["recurrence_rule"])
+    await callback.answer(f"👤 Ответственный: {new_who}")
 
-    await message.reply(
-        f"👤 **Ответственный за задачу #{task_id} изменен на {raw_user}!**\n"
-        f"📌 *{task_name}*",
-        parse_mode="Markdown",
+    text = (
+        f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n\n"
+        f"📌 **{task['text']}**\n"
+        f"👤 Ответственный: **{new_who}** (сменился: {old_who} ➡️ {new_who})\n"
+        f"🔁 Расписание: **{rule_desc}**\n\n"
+        f"_Пожалуйста, отметьте выполнение после завершения:_"
     )
+    keyboard = make_reminder_keyboard(task_id)
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
 # ОТМЕТИТЬ ВЫПОЛНЕННОЙ
@@ -808,15 +903,14 @@ async def callback_done(callback: types.CallbackQuery):
 
 # КНОПКА "ОБНОВИТЬ СПИСОК"
 @dp.callback_query(F.data == "refresh_tasks")
-async def callback_refresh_tasks(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
+async def callback_refresh_tasks(callback: types.CallbackQuery):
     tasks = db_get_all_tasks(callback.message.chat.id)
 
     if not tasks:
         await callback.answer("Список задач пуст")
         await callback.message.edit_text(
             "ℹ️ **Список задач пуст.**\n"
-            "Создайте новую задачу: `/task Пропылесосить каждую субботу в 12:00 @alex`",
+            "Создайте новую задачу: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
@@ -831,7 +925,7 @@ async def callback_refresh_tasks(callback: types.CallbackQuery, state: FSMContex
         "\n_Кнопки в каждой строке:_\n"
         "📖 — раскрыть задачу полностью\n"
         "🗑 — удалить\n"
-        "👤 — сменить ответственного"
+        "👤 — переключить на следующего человека"
     )
 
     text = "\n".join(lines)
@@ -852,6 +946,7 @@ async def setup_bot_commands(bot: Bot):
     commands = [
         BotCommand(command="tasks", description="Список задач (с 3 кнопками управления)"),
         BotCommand(command="task", description="Создать постоянную задачу: /task <текст>"),
+        BotCommand(command="members", description="Настроить порядок троих участников: /members"),
         BotCommand(command="help", description="Справка по использованию"),
     ]
     try:
