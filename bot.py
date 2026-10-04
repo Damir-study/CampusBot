@@ -609,22 +609,69 @@ from aiogram import BaseMiddleware
 
 
 class MemberTrackerMiddleware(BaseMiddleware):
-    """Автоматически регистрирует участников группы при сообщениях и кликах."""
+    """Автоматически регистрирует участников группы при сообщениях, событиях входа и кликах."""
     async def __call__(self, handler, event, data):
         if isinstance(event, types.Message):
+            chat_id = event.chat.id
+
+            # 1. Автор сообщения
             if event.from_user and not event.from_user.is_bot:
                 tag = f"@{event.from_user.username}" if event.from_user.username else event.from_user.full_name
-                db_register_member(event.chat.id, tag)
+                db_register_member(chat_id, tag)
+
+            # 2. Добавленные в группу участники (сервисное сообщение Telegram)
+            if event.new_chat_members:
+                for new_m in event.new_chat_members:
+                    if not new_m.is_bot:
+                        tag = f"@{new_m.username}" if new_m.username else new_m.full_name
+                        db_register_member(chat_id, tag)
+
+            # 3. Автор сообщения, на которое ответили (reply)
+            if event.reply_to_message and event.reply_to_message.from_user and not event.reply_to_message.from_user.is_bot:
+                ru = event.reply_to_message.from_user
+                tag = f"@{ru.username}" if ru.username else ru.full_name
+                db_register_member(chat_id, tag)
+
+            # 4. Любые упомянутые в тексте @username
+            text = event.text or event.caption or ""
+            for mention in re.findall(r'@([a-zA-Z0-9_]{3,32})', text):
+                if not mention.lower().endswith("bot"):
+                    db_register_member(chat_id, f"@{mention}")
+
         elif isinstance(event, types.CallbackQuery):
             if event.from_user and not event.from_user.is_bot and event.message:
                 tag = f"@{event.from_user.username}" if event.from_user.username else event.from_user.full_name
                 db_register_member(event.message.chat.id, tag)
+
         return await handler(event, data)
+
+
+async def sync_chat_admins(bot: Bot, chat_id: int):
+    """Синхронизирует администраторов чата через Telegram API."""
+    try:
+        admins = await bot.get_chat_administrators(chat_id)
+        for admin in admins:
+            if admin.user and not admin.user.is_bot:
+                tag = f"@{admin.user.username}" if admin.user.username else admin.user.full_name
+                db_register_member(chat_id, tag)
+    except Exception as e:
+        logger.debug("Не удалось получить администраторов чата %d: %s", chat_id, e)
 
 
 dp = Dispatcher()
 dp.message.outer_middleware(MemberTrackerMiddleware())
 dp.callback_query.outer_middleware(MemberTrackerMiddleware())
+
+
+@dp.chat_member()
+async def handle_chat_member_updated(event: types.ChatMemberUpdated):
+    """Автоматически регистрирует нового участника при вступлении или добавлении в группу."""
+    if event.new_chat_member and event.new_chat_member.user and not event.new_chat_member.user.is_bot:
+        if event.new_chat_member.status in ("member", "administrator", "creator", "restricted"):
+            u = event.new_chat_member.user
+            tag = f"@{u.username}" if u.username else u.full_name
+            db_register_member(event.chat.id, tag)
+            logger.info("Новый участник добавлен в круг группы %d: %s", event.chat.id, tag)
 
 
 @dp.message(Command("start"))
@@ -743,6 +790,7 @@ async def cmd_task(message: types.Message, command: CommandObject):
 
 @dp.message(Command("tasks"))
 async def cmd_tasks(message: types.Message):
+    await sync_chat_admins(message.bot, message.chat.id)
     tasks = db_get_all_tasks(message.chat.id)
 
     if not tasks:
@@ -809,12 +857,13 @@ async def callback_delete_task(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("rotate:"))
 async def callback_rotate_assignee_list(callback: types.CallbackQuery):
     task_id = int(callback.data.split(":")[1])
+    await sync_chat_admins(callback.bot, callback.message.chat.id)
     success, old_who, new_who = db_rotate_task_assignee(task_id)
 
     if not success:
         await callback.answer(
-            "ℹ️ В группе пока обнаружен только 1 участник.\n"
-            "Когда другие участники напишут в чат, они подключатся к кругу ротации!",
+            "ℹ️ В круге пока только 1 участник.\n"
+            "Чтобы добавить других, пусть они напишут любое сообщение в группу или упомяните их через @юзернейм!",
             show_alert=True,
         )
         return
@@ -841,12 +890,13 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("rotate_rem:"))
 async def callback_rotate_assignee_reminder(callback: types.CallbackQuery):
     task_id = int(callback.data.split(":")[1])
+    await sync_chat_admins(callback.bot, callback.message.chat.id)
     success, old_who, new_who = db_rotate_task_assignee(task_id)
 
     if not success:
         await callback.answer(
-            "ℹ️ В группе пока только 1 участник.\n"
-            "Когда другие напишут в чат, они подключатся к очереди!",
+            "ℹ️ В круге пока только 1 участник.\n"
+            "Чтобы добавить других, пусть они напишут любое сообщение в группу или упомяните их через @юзернейм!",
             show_alert=True,
         )
         return
@@ -1003,7 +1053,7 @@ async def main():
 
     logger.info("Бот запускается... (Таймзона: %s)", BOT_TZ)
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
 

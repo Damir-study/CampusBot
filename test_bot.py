@@ -10,7 +10,7 @@ os.environ["TIMEZONE"] = "Europe/Moscow"
 
 import bot
 
-class TestBotRotation(unittest.TestCase):
+class TestBotRotation(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         bot.DB_PATH = Path(test_dir.name) / f"test_{datetime.now().timestamp()}.db"
         bot.init_db()
@@ -172,6 +172,34 @@ class TestBotRotation(unittest.TestCase):
         self.assertNotIn("✅ Выполнено", all_texts)
         self.assertFalse(any(c.startswith("done:") for c in all_callbacks))
         self.assertTrue(any(c.startswith("rotate_rem:") for c in all_callbacks))
+
+    async def test_middleware_tracks_mentions_and_new_members(self):
+        from unittest.mock import AsyncMock, MagicMock
+        mw = bot.MemberTrackerMiddleware()
+        handler = AsyncMock()
+
+        chat_id = 888
+        new_user = MagicMock()
+        new_user.is_bot = False
+        new_user.username = "newbie"
+
+        event = MagicMock(spec=bot.types.Message)
+        event.chat = MagicMock()
+        event.chat.id = chat_id
+        event.from_user = MagicMock()
+        event.from_user.is_bot = False
+        event.from_user.username = "inviter"
+        event.new_chat_members = [new_user]
+        event.reply_to_message = None
+        event.text = "Добро пожаловать @guest!"
+        event.caption = None
+
+        await mw(handler, event, {})
+
+        members = bot.db_get_chat_members(chat_id)
+        self.assertIn("@inviter", members)
+        self.assertIn("@newbie", members)
+        self.assertIn("@guest", members)
 
 if __name__ == "__main__":
     unittest.main()
