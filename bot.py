@@ -509,15 +509,26 @@ def make_reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
 # ДИСПЕТЧЕР И ОБРАБОТЧИКИ
 # ============================================================================
 
+from aiogram import BaseMiddleware
+
+
+class MemberTrackerMiddleware(BaseMiddleware):
+    """Автоматически регистрирует участников группы при сообщениях и кликах."""
+    async def __call__(self, handler, event, data):
+        if isinstance(event, types.Message):
+            if event.from_user and not event.from_user.is_bot:
+                tag = f"@{event.from_user.username}" if event.from_user.username else event.from_user.full_name
+                db_register_member(event.chat.id, tag)
+        elif isinstance(event, types.CallbackQuery):
+            if event.from_user and not event.from_user.is_bot and event.message:
+                tag = f"@{event.from_user.username}" if event.from_user.username else event.from_user.full_name
+                db_register_member(event.message.chat.id, tag)
+        return await handler(event, data)
+
+
 dp = Dispatcher()
-
-
-@dp.message(F.chat.type.in_({"group", "supergroup"}))
-async def track_group_members(message: types.Message):
-    """Автоматически запоминает участников группы при любом сообщении."""
-    if message.from_user and not message.from_user.is_bot:
-        tag = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
-        db_register_member(message.chat.id, tag)
+dp.message.outer_middleware(MemberTrackerMiddleware())
+dp.callback_query.outer_middleware(MemberTrackerMiddleware())
 
 
 @dp.message(Command("start"))
