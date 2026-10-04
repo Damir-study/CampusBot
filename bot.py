@@ -485,17 +485,22 @@ def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def format_task_short_info(task: sqlite3.Row) -> str:
+    """Форматирует краткую информацию: задача, исполнитель и следующий срок."""
+    who = task["assignee"] if task["assignee"] else "не назначен"
+    next_time = format_dt(task["remind_at"])
+    return (
+        f"📌 **Задача:** {task['text']}\n"
+        f"👤 **Исполнитель:** {who}\n"
+        f"⏰ **В следующий раз:** {next_time}"
+    )
+
+
 def make_task_detail_keyboard(task_id: int) -> InlineKeyboardMarkup:
     buttons = [
         [
-            InlineKeyboardButton(text="✅ Отметить выполненной", callback_data=f"done:{task_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="👤 Сменить на следующего", callback_data=f"rotate_detail:{task_id}"),
-            InlineKeyboardButton(text="🗑 Удалить задачу", callback_data=f"del:{task_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="🔙 Назад к списку всех задач", callback_data="refresh_tasks"),
+            InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
+            InlineKeyboardButton(text="🔙 Назад к списку", callback_data="refresh_tasks"),
         ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -667,20 +672,7 @@ async def callback_view_task(callback: types.CallbackQuery):
         await callback.answer("Задача не найдена!", show_alert=True)
         return
 
-    who = f"**{task['assignee']}**" if task['assignee'] else "*не назначен*"
-    last_done = format_dt(task['completed_at']) if task['completed_at'] else "еще не выполнялась"
-    last_by = f"({task['completed_by']})" if task['completed_by'] else ""
-
-    text = (
-        f"📋 **Полная информация о задаче #{task['id']}:**\n\n"
-        f"📌 **Что делать:** {task['text']}\n"
-        f"👤 **Ответственный:** {who}\n"
-        f"🔁 **Периодичность:** {format_rule_desc(task['recurrence_rule'])}\n"
-        f"⏰ **Следующее напоминание:** {format_dt(task['remind_at'])}\n"
-        f"📅 **Создана:** {format_dt(task['created_at'])} (автор: {task['creator_name']})\n"
-        f"🏁 **Последний раз выполнена:** {last_done} {last_by}\n"
-    )
-
+    text = format_task_short_info(task)
     await callback.answer()
     keyboard = make_task_detail_keyboard(task_id)
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
@@ -752,20 +744,7 @@ async def callback_rotate_assignee_detail(callback: types.CallbackQuery):
 
     await callback.answer(f"👤 Назначен {new_who}!")
     task = db_get_task(task_id)
-
-    who = f"**{task['assignee']}**" if task['assignee'] else "*не назначен*"
-    last_done = format_dt(task['completed_at']) if task['completed_at'] else "еще не выполнялась"
-    last_by = f"({task['completed_by']})" if task['completed_by'] else ""
-
-    text = (
-        f"📋 **Полная информация о задаче #{task['id']}:**\n\n"
-        f"📌 **Что делать:** {task['text']}\n"
-        f"👤 **Ответственный:** {who}\n"
-        f"🔁 **Периодичность:** {format_rule_desc(task['recurrence_rule'])}\n"
-        f"⏰ **Следующее напоминание:** {format_dt(task['remind_at'])}\n"
-        f"📅 **Создана:** {format_dt(task['created_at'])} (автор: {task['creator_name']})\n"
-        f"🏁 **Последний раз выполнена:** {last_done} {last_by}\n"
-    )
+    text = format_task_short_info(task)
     keyboard = make_task_detail_keyboard(task_id)
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 

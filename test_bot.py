@@ -90,5 +90,21 @@ class TestBotRotation(unittest.TestCase):
         self.assertEqual(run.weekday(), 4)
         self.assertEqual(run.hour, 12)
 
+    def test_format_task_short_info(self):
+        task_id = bot.db_add_task(
+            chat_id=111,
+            text="Помыть полы",
+            assignee="@masha",
+            creator_id=1,
+            creator_name="@alex",
+            remind_at=self.now,
+            recurrence_rule="weekly:5:12:00"
+        )
+        task = bot.db_get_task(task_id)
+        info = bot.format_task_short_info(task)
+        self.assertIn("Помыть полы", info)
+        self.assertIn("@masha", info)
+        self.assertIn("В следующий раз:", info)
+
 if __name__ == "__main__":
     unittest.main()
