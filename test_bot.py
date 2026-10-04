@@ -464,6 +464,34 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jan_run.month, 1)
         self.assertEqual(jan_run.day, 1)
 
+    def test_homoglyph_and_case_deduplication(self):
+        chat_id = 4444
+        # Регистрируем пользователя с заглавной I (как в реальном Telegram юзернейме)
+        bot.db_register_member(chat_id, "@absoIuty")
+        self.assertEqual(bot.db_get_chat_members(chat_id), ["@absoIuty"])
+
+        # Пытаемся зарегистрировать со строчной l (@absoluty)
+        bot.db_register_member(chat_id, "@absoluty")
+        # Дубликат не должен создаваться!
+        self.assertEqual(bot.db_get_chat_members(chat_id), ["@absoIuty"])
+
+        # Пытаемся зарегистрировать в другом регистре (@ABSOIUTY)
+        bot.db_register_member(chat_id, "@ABSOIUTY")
+        self.assertEqual(bot.db_get_chat_members(chat_id), ["@absoIuty"])
+
+        # При создании задачи с @absoluty ответственный резолвится к @absoIuty
+        tid = bot.db_add_task(
+            chat_id=chat_id,
+            text="Тестовая задача",
+            assignee="@absoluty",
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="daily:12:00",
+        )
+        task = bot.db_get_task(tid)
+        self.assertEqual(task["assignee"], "@absoIuty")
+
 
 if __name__ == "__main__":
     unittest.main()

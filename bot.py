@@ -142,6 +142,39 @@ def init_db():
     logger.info("База данных готова к работе: %s", DB_PATH.resolve())
 
 
+def normalize_visual_username(s: str) -> str:
+    # Приводит к нижнему регистру и нормализует визуально неразличимые символы (I -> l, 1 -> l)
+    return s.lower().replace("i", "l").replace("1", "l")
+
+
+def resolve_member_tag(chat_id: int, tag: Optional[str]) -> Optional[str]:
+    """
+    Сопоставляет указанный тег с уже существующими участниками чата
+    (с учетом регистра и визуальных двойников вроде I и l).
+    """
+    if not tag:
+        return tag
+    tag_clean = tag.strip()
+    if not tag_clean.startswith("@") and " " not in tag_clean:
+        tag_clean = f"@{tag_clean}"
+
+    members = db_get_chat_members(chat_id)
+    # 1. Точное совпадение
+    for m in members:
+        if m == tag_clean:
+            return m
+    # 2. Без учета регистра
+    for m in members:
+        if m.lower() == tag_clean.lower():
+            return m
+    # 3. Визуальное совпадение (например, I vs l)
+    norm = normalize_visual_username(tag_clean)
+    for m in members:
+        if normalize_visual_username(m) == norm:
+            return m
+    return tag_clean
+
+
 def db_register_member(chat_id: int, username: str):
     """Регистрирует участника группы для последующей ротации."""
     if not username:
@@ -150,16 +183,20 @@ def db_register_member(chat_id: int, username: str):
     if not username.startswith("@") and " " not in username:
         username = f"@{username}"
 
+    # Проверяем, есть ли уже такой участник (включая нечувствительность к регистру и визуальные опечатки I/l)
+    existing = resolve_member_tag(chat_id, username)
+    members = db_get_chat_members(chat_id)
+    if existing in members:
+        return
+
     with db_session() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT order_idx FROM chat_members WHERE chat_id = ? AND username = ?", (chat_id, username))
-        if not cur.fetchone():
-            cur.execute("SELECT COALESCE(MAX(order_idx), -1) as max_idx FROM chat_members WHERE chat_id = ?", (chat_id,))
-            max_idx = cur.fetchone()["max_idx"]
-            cur.execute(
-                "INSERT OR IGNORE INTO chat_members (chat_id, username, order_idx) VALUES (?, ?, ?)",
-                (chat_id, username, max_idx + 1),
-            )
+        cur.execute("SELECT COALESCE(MAX(order_idx), -1) as max_idx FROM chat_members WHERE chat_id = ?", (chat_id,))
+        max_idx = cur.fetchone()["max_idx"]
+        cur.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, username, order_idx) VALUES (?, ?, ?)",
+            (chat_id, username, max_idx + 1),
+        )
 
 
 def db_set_chat_members(chat_id: int, members: list[str]):
@@ -198,18 +235,20 @@ def db_rotate_task_assignee(task_id: int) -> Tuple[bool, Optional[str], Optional
     members = db_get_chat_members(chat_id)
 
     # Если у задачи есть ответственный, но его еще нет в списке участников
-    if task["assignee"] and task["assignee"] not in members:
-        db_register_member(chat_id, task["assignee"])
-        members = db_get_chat_members(chat_id)
+    if task["assignee"]:
+        resolved = resolve_member_tag(chat_id, task["assignee"])
+        if resolved not in members:
+            db_register_member(chat_id, task["assignee"])
+            members = db_get_chat_members(chat_id)
 
     if not members:
         return False, None, None
 
-    if len(members) == 1 and task["assignee"] == members[0]:
+    curr = resolve_member_tag(chat_id, task["assignee"]) if task["assignee"] else None
+    if len(members) == 1 and curr == members[0]:
         return False, task["assignee"], members[0]
 
-    curr = task["assignee"]
-    if curr in members:
+    if curr and curr in members:
         idx = members.index(curr)
         next_member = members[(idx + 1) % len(members)]
     else:
@@ -233,8 +272,10 @@ def db_add_task(
     remind_iso = remind_at.isoformat()
 
     # Регистрируем ответственного и автора (если не бот)
-    if assignee and not assignee.lower().endswith("bot"):
-        db_register_member(chat_id, assignee)
+    if assignee:
+        assignee = resolve_member_tag(chat_id, assignee)
+        if not assignee.lower().endswith("bot"):
+            db_register_member(chat_id, assignee)
     if creator_name and not creator_name.lower().endswith("bot"):
         db_register_member(chat_id, creator_name)
 
@@ -281,8 +322,11 @@ def db_add_group_task(
 
     for sub in subtasks:
         who = sub.get("assignee")
-        if who and not who.lower().endswith("bot"):
-            db_register_member(chat_id, who)
+        if who:
+            resolved_who = resolve_member_tag(chat_id, who)
+            sub["assignee"] = resolved_who
+            if not resolved_who.lower().endswith("bot"):
+                db_register_member(chat_id, resolved_who)
 
     with db_session() as conn:
         cur = conn.cursor()
