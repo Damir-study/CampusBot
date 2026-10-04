@@ -464,23 +464,24 @@ def format_dt(iso_str: Optional[str]) -> str:
 def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
     """
     В каждой строке ровно 3 кнопки:
-    1) Раскрыть таску полностью (📖)
-    2) Удалить ее (🗑)
-    3) Поменять ответственного на следующего по кругу (👤)
+    1) Название задачи (раскрывает таску полностью)
+    2) Мусорка (🗑)
+    3) Значок смены выполняющего (👤)
     """
     rows = []
     for t in tasks:
         tid = t["id"]
+        task_name = t["text"].strip()
+        if len(task_name) > 24:
+            task_name = task_name[:21] + "..."
+
         row = [
-            InlineKeyboardButton(text=f"📖 #{tid}", callback_data=f"view:{tid}"),
-            InlineKeyboardButton(text=f"🗑 #{tid}", callback_data=f"del:{tid}"),
-            InlineKeyboardButton(text=f"👤 #{tid}", callback_data=f"rotate:{tid}"),
+            InlineKeyboardButton(text=task_name, callback_data=f"view:{tid}"),
+            InlineKeyboardButton(text="🗑", callback_data=f"del:{tid}"),
+            InlineKeyboardButton(text="👤", callback_data=f"rotate:{tid}"),
         ]
         rows.append(row)
 
-    rows.append([
-        InlineKeyboardButton(text="🔄 Обновить список", callback_data="refresh_tasks")
-    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -642,28 +643,14 @@ async def cmd_tasks(message: types.Message):
 
     if not tasks:
         await message.answer(
-            "ℹ️ **Список задач пуст.**\n"
-            "Создайте новую задачу: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
+            "ℹ️ **Задач пока нет.**\n"
+            "Создайте новую: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
             parse_mode="Markdown",
         )
         return
 
-    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
-    for t in tasks:
-        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
-        rule_desc = format_rule_desc(t['recurrence_rule'])
-        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
-
-    lines.append(
-        "\n_Кнопки в каждой строке:_\n"
-        "📖 — раскрыть задачу полностью\n"
-        "🗑 — удалить\n"
-        "👤 — переключить на следующего человека"
-    )
-
-    text = "\n".join(lines)
     keyboard = make_tasks_keyboard(tasks)
-    await message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
+    await message.answer("📋 **Задачи:**", reply_markup=keyboard, parse_mode="Markdown")
 
 
 # ============================================================================
@@ -721,22 +708,8 @@ async def callback_delete_task(callback: types.CallbackQuery):
         )
         return
 
-    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
-    for t in tasks:
-        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
-        rule_desc = format_rule_desc(t['recurrence_rule'])
-        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
-
-    lines.append(
-        "\n_Кнопки в каждой строке:_\n"
-        "📖 — раскрыть задачу полностью\n"
-        "🗑 — удалить\n"
-        "👤 — переключить на следующего человека"
-    )
-
-    text = "\n".join(lines)
     keyboard = make_tasks_keyboard(tasks)
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    await callback.message.edit_text("📋 **Задачи:**", reply_markup=keyboard, parse_mode="Markdown")
 
 
 # 3) ПОМЕНЯТЬ ОТВЕТСТВЕННОГО АВТОМАТИЧЕСКИ ПО КРУГУ (ИЗ СПИСКА /tasks)
@@ -755,25 +728,10 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
 
     await callback.answer(f"👤 Ответственный: {new_who}")
 
-    # Мгновенно обновляем список задач на экране
     tasks = db_get_all_tasks(callback.message.chat.id)
-    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
-    for t in tasks:
-        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
-        rule_desc = format_rule_desc(t['recurrence_rule'])
-        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
-
-    lines.append(
-        "\n_Кнопки в каждой строке:_\n"
-        "📖 — раскрыть задачу полностью\n"
-        "🗑 — удалить\n"
-        "👤 — переключить на следующего человека"
-    )
-
-    text = "\n".join(lines)
     keyboard = make_tasks_keyboard(tasks)
     try:
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+        await callback.message.edit_text("📋 **Задачи:**", reply_markup=keyboard, parse_mode="Markdown")
     except Exception:
         pass
 
@@ -873,40 +831,22 @@ async def callback_done(callback: types.CallbackQuery):
 
 
 # КНОПКА "ОБНОВИТЬ СПИСОК"
+# КНОПКА "ОБНОВИТЬ СПИСОК / НАЗАД"
 @dp.callback_query(F.data == "refresh_tasks")
 async def callback_refresh_tasks(callback: types.CallbackQuery):
     tasks = db_get_all_tasks(callback.message.chat.id)
 
     if not tasks:
         await callback.answer("Список задач пуст")
-        await callback.message.edit_text(
-            "ℹ️ **Список задач пуст.**\n"
-            "Создайте новую задачу: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
-            parse_mode="Markdown",
-        )
+        await callback.message.edit_text("ℹ️ **Задач пока нет.**", parse_mode="Markdown")
         return
 
-    lines = [f"📋 **Список задач ({len(tasks)}):**\n"]
-    for t in tasks:
-        who = f"({t['assignee']})" if t['assignee'] else "(не назначен)"
-        rule_desc = format_rule_desc(t['recurrence_rule'])
-        lines.append(f"• **#{t['id']}** {t['text']} {who} — {rule_desc}")
-
-    lines.append(
-        "\n_Кнопки в каждой строке:_\n"
-        "📖 — раскрыть задачу полностью\n"
-        "🗑 — удалить\n"
-        "👤 — переключить на следующего человека"
-    )
-
-    text = "\n".join(lines)
     keyboard = make_tasks_keyboard(tasks)
-
     try:
-        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
-        await callback.answer("Список обновлен")
+        await callback.message.edit_text("📋 **Задачи:**", reply_markup=keyboard, parse_mode="Markdown")
+        await callback.answer()
     except Exception:
-        await callback.answer("Изменений нет")
+        await callback.answer()
 
 
 # ============================================================================

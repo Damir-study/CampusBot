@@ -71,11 +71,14 @@ class TestBotRotation(unittest.TestCase):
         tasks = bot.db_get_all_tasks(999)
         keyboard = bot.make_tasks_keyboard(tasks)
 
-        # 3 кнопки в строке: view, del, rotate
+        # 3 кнопки в строке: название, мусорка, значок смены
         row = keyboard.inline_keyboard[0]
         self.assertEqual(len(row), 3)
+        self.assertEqual(row[0].text, "Задача 1")
         self.assertTrue(row[0].callback_data.startswith("view:"))
+        self.assertEqual(row[1].text, "🗑")
         self.assertTrue(row[1].callback_data.startswith("del:"))
+        self.assertEqual(row[2].text, "👤")
         self.assertTrue(row[2].callback_data.startswith("rotate:"))
 
     def test_parse_friday_and_space_time(self):
