@@ -88,6 +88,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
                 text TEXT NOT NULL,
+                description TEXT,
                 assignee TEXT,
                 creator_id INTEGER NOT NULL,
                 creator_name TEXT NOT NULL,
@@ -100,6 +101,13 @@ def init_db():
                 recurrence_rule TEXT NOT NULL
             )
         """)
+        # Миграция существующей БД: добавляем колонку description, если её нет
+        cur = conn.cursor()
+        cur.execute("PRAGMA table_info(tasks)")
+        columns = [row["name"] for row in cur.fetchall()]
+        if "description" not in columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN description TEXT")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS chat_members (
                 chat_id INTEGER NOT NULL,
@@ -198,6 +206,7 @@ def db_add_task(
     creator_name: str,
     remind_at: datetime,
     recurrence_rule: str,
+    description: Optional[str] = None,
 ) -> int:
     now_iso = datetime.now(BOT_TZ).isoformat()
     remind_iso = remind_at.isoformat()
@@ -213,14 +222,15 @@ def db_add_task(
         cur.execute(
             """
             INSERT INTO tasks (
-                chat_id, text, assignee, creator_id, creator_name,
+                chat_id, text, description, assignee, creator_id, creator_name,
                 created_at, remind_at, recurrence_rule
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chat_id,
                 text,
+                description,
                 assignee,
                 creator_id,
                 creator_name,
@@ -435,11 +445,73 @@ def parse_periodicity(text: str, now: datetime) -> Optional[Tuple[str, str, date
     return None
 
 
+def extract_title_and_description(text: str) -> Tuple[str, Optional[str]]:
+    """
+    Разделяет текст задачи на краткое название и опциональное подробное описание.
+    Поддерживает форматы:
+    1) С новой строки:
+       Пропылесосить
+       Взять пылесос в шкафу
+    2) Через разделитель | или //:
+       Пропылесосить | Взять пылесос в шкафу
+    3) Через ключевое слово 'описание:' / 'desc:':
+       Пропылесосить описание: Взять пылесос в шкафу
+    """
+    text = text.strip()
+
+    # 1. Многострочный ввод
+    if "\n" in text:
+        lines = [line.strip() for line in text.split("\n")]
+        non_empty = [line for line in lines if line]
+        if len(non_empty) > 1:
+            title = non_empty[0]
+            desc = "\n".join(non_empty[1:])
+            desc = re.sub(r'^(?:описание|desc|description)\s*[:\-–—]?\s*', '', desc, flags=re.IGNORECASE).strip()
+            title = re.sub(r'[\s\-–—:]+$', '', title).strip()
+            title = re.sub(r'[ \t]+', ' ', title).strip()
+            return title, (desc if desc else None)
+        elif len(non_empty) == 1:
+            text = non_empty[0]
+
+    # 2. Разделители | или //
+    delim = None
+    if "|" in text:
+        delim = "|"
+    elif "//" in text:
+        delim = "//"
+
+    if delim:
+        parts = text.split(delim, 1)
+        cand_title = parts[0].strip()
+        cand_desc = parts[1].strip()
+        if cand_title and cand_desc:
+            cand_desc = re.sub(r'^(?:описание|desc|description)\s*[:\-–—]?\s*', '', cand_desc, flags=re.IGNORECASE).strip()
+            cand_title = re.sub(r'[\s\-–—:]+$', '', cand_title).strip()
+            cand_title = re.sub(r'[ \t]+', ' ', cand_title).strip()
+            return cand_title, (cand_desc if cand_desc else None)
+
+    # 3. Ключевое слово 'описание:' / 'desc:'
+    m = re.search(r'(?:^|[\s\-–—])(?:описание|desc|description)\s*[:\-–—]\s*(.+)$', text, re.IGNORECASE | re.DOTALL)
+    if m:
+        cand_title = text[:m.start()].strip()
+        cand_desc = m.group(1).strip()
+        if cand_title.endswith("(") and cand_desc.endswith(")"):
+            cand_title = cand_title[:-1].strip()
+            cand_desc = cand_desc[:-1].strip()
+        cand_title = re.sub(r'[\s\-–—:]+$', '', cand_title).strip()
+        cand_title = re.sub(r'[ \t]+', ' ', cand_title).strip()
+        if cand_title and cand_desc:
+            return cand_title, cand_desc
+
+    text = re.sub(r'[ \t]+', ' ', text).strip()
+    return text, None
+
+
 def parse_task_command_input(
     raw: str,
     now: datetime,
     reply_user: Optional[types.User] = None,
-) -> Tuple[str, Optional[str], Optional[str], Optional[datetime]]:
+) -> Tuple[str, Optional[str], Optional[str], Optional[str], Optional[datetime]]:
     text = raw.strip()
     assignee = None
 
@@ -456,11 +528,11 @@ def parse_task_command_input(
     period_res = parse_periodicity(text, now)
     if period_res:
         clean_text, rule, first_run = period_res
-        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
-        return clean_text, assignee, rule, first_run
+        title, description = extract_title_and_description(clean_text)
+        return title, description, assignee, rule, first_run
 
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text, assignee, None, None
+    title, description = extract_title_and_description(text)
+    return title, description, assignee, None, None
 
 
 def format_dt(iso_str: Optional[str]) -> str:
@@ -509,14 +581,15 @@ def make_tasks_keyboard(tasks: list[sqlite3.Row]) -> InlineKeyboardMarkup:
 
 
 def format_task_short_info(task: sqlite3.Row) -> str:
-    """Форматирует краткую информацию: задача, исполнитель и следующий срок."""
+    """Форматирует краткую информацию: задача, описание (если есть), исполнитель и следующий срок."""
     who = task["assignee"] if task["assignee"] else "не назначен"
     next_time = format_dt(task["remind_at"])
-    return (
-        f"📌 **Задача:** {task['text']}\n"
-        f"👤 **Исполнитель:** {who}\n"
-        f"⏰ **В следующий раз:** {next_time}"
-    )
+    lines = [f"📌 **Задача:** {task['text']}"]
+    if "description" in task.keys() and task["description"]:
+        lines.append(f"📝 **Описание:** {task['description']}")
+    lines.append(f"👤 **Исполнитель:** {who}")
+    lines.append(f"⏰ **В следующий раз:** {next_time}")
+    return "\n".join(lines)
 
 
 def make_reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
@@ -560,7 +633,7 @@ async def cmd_start(message: types.Message):
         "👋 **Бот для управления постоянными задачами в группе!**\n\n"
         "📌 **Основные команды:**\n"
         "• `/tasks` — список всех задач с 3 кнопками управления\n"
-        "• `/task <текст> <периодичность> [@ответственный]` — создать постоянную задачу\n"
+        "• `/task <текст> <периодичность> [@ответственный] [| описание]` — создать постоянную задачу\n"
         "• `/help` — примеры и справка\n\n"
         "В списке `/tasks` для каждой задачи:\n"
         "1️⃣ **📖** — раскрыть задачу полностью\n"
@@ -576,6 +649,8 @@ async def cmd_help(message: types.Message):
         "📖 **Гайд по использованию:**\n\n"
         "1️⃣ **Создание задачи (`/task`):**\n"
         "• `/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
+        "• С опциональным описанием (через `|` или с новой строки):\n"
+        "  `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу`\n"
         "• `/task Вынести мусор каждый понедельник в 09:30 @ivan`\n"
         "• `/task Полить цветы каждую среду в 18:00 @masha`\n\n"
         "2️⃣ **Автоматическая смена ответственного:**\n"
@@ -596,8 +671,12 @@ async def cmd_task(message: types.Message, command: CommandObject):
     if not raw_args:
         await message.reply(
             "❗ Укажите, что нужно делать, как часто и кто ответственный.\n\n"
-            "**Пример:**\n"
-            "`/task Пропылесосить каждую пятницу в 12:00 @alex`",
+            "**Примеры:**\n"
+            "• `/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
+            "• `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу` (с описанием)\n"
+            "• Или со следующей строки:\n"
+            "`/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
+            "`Взять пылесос в шкафу`",
             parse_mode="Markdown",
         )
         return
@@ -605,7 +684,7 @@ async def cmd_task(message: types.Message, command: CommandObject):
     now = datetime.now(BOT_TZ)
     reply_user = message.reply_to_message.from_user if message.reply_to_message else None
 
-    text, assignee, rule, first_run = parse_task_command_input(raw_args, now, reply_user)
+    text, description, assignee, rule, first_run = parse_task_command_input(raw_args, now, reply_user)
 
     if not text:
         await message.reply("❗ Текст задачи не может быть пустым.")
@@ -618,7 +697,8 @@ async def cmd_task(message: types.Message, command: CommandObject):
             "• `каждую пятницу в 12:00` (или `каждую пятницу в 12 00`)\n"
             "• `каждый понедельник 09:30`\n"
             "• `каждый день в 19:00`\n\n"
-            "Попробуйте: `/task Пропылесосить каждую пятницу в 12:00 @alex`",
+            "**С описанием:**\n"
+            "• `/task Пропылесосить каждую пятницу в 12:00 @alex | Взять пылесос в шкафу`",
             parse_mode="Markdown",
         )
         return
@@ -632,6 +712,7 @@ async def cmd_task(message: types.Message, command: CommandObject):
     task_id = db_add_task(
         chat_id=message.chat.id,
         text=text,
+        description=description,
         assignee=assignee,
         creator_id=message.from_user.id,
         creator_name=creator_name,
@@ -640,18 +721,24 @@ async def cmd_task(message: types.Message, command: CommandObject):
     )
 
     who_str = f"👤 Ответственный: **{assignee}**" if assignee else "👤 Ответственный: *не назначен*"
-    desc = (
-        f"✅ **Постоянная задача #{task_id} создана!**\n\n"
-        f"📌 **{text}**\n"
-        f"{who_str}\n"
-        f"🔁 Периодичность: **{format_rule_desc(rule)}**\n"
-        f"⏰ Первое напоминание: **{format_dt(first_run.isoformat())}**"
-    )
+    lines = [
+        f"✅ **Постоянная задача #{task_id} создана!**\n",
+        f"📌 **{text}**",
+    ]
+    if description:
+        lines.append(f"📝 **Описание:** {description}")
+    lines.append(who_str)
+    lines.append(f"🔁 Периодичность: **{format_rule_desc(rule)}**")
+    lines.append(f"⏰ Первое напоминание: **{format_dt(first_run.isoformat())}**")
+    desc = "\n".join(lines)
 
     detail_btn = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="📖 Открыть в /tasks", callback_data=f"view:{task_id}")]]
     )
-    await message.answer(desc, reply_markup=detail_btn, parse_mode="Markdown")
+    try:
+        await message.answer(desc, reply_markup=detail_btn, parse_mode="Markdown")
+    except Exception:
+        await message.answer(desc, reply_markup=detail_btn)
 
 
 @dp.message(Command("tasks"))
@@ -686,7 +773,10 @@ async def callback_view_task(callback: types.CallbackQuery):
 
     await callback.answer()
     text = format_task_short_info(task)
-    await callback.message.answer(text, parse_mode="Markdown")
+    try:
+        await callback.message.answer(text, parse_mode="Markdown")
+    except Exception:
+        await callback.message.answer(text)
 
 
 # 2) УДАЛИТЬ ТАСКУ
@@ -732,13 +822,19 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
     await callback.answer(f"👤 Назначен {new_who}")
 
     task = db_get_task(task_id)
-    text = (
-        f"🔄 **Исполнитель обновлен!**\n\n"
-        f"📌 **Задача:** {task['text']}\n"
-        f"👤 **Исполнитель:** {new_who}\n"
-        f"⏰ **В следующий раз:** {format_dt(task['remind_at'])}"
-    )
-    await callback.message.answer(text, parse_mode="Markdown")
+    lines = [
+        "🔄 **Исполнитель обновлен!**\n",
+        f"📌 **Задача:** {task['text']}",
+    ]
+    if "description" in task.keys() and task["description"]:
+        lines.append(f"📝 **Описание:** {task['description']}")
+    lines.append(f"👤 **Исполнитель:** {new_who}")
+    lines.append(f"⏰ **В следующий раз:** {format_dt(task['remind_at'])}")
+    text = "\n".join(lines)
+    try:
+        await callback.message.answer(text, parse_mode="Markdown")
+    except Exception:
+        await callback.message.answer(text)
 
 
 # СМЕНА ПОД НАПОМИНАНИЕМ
@@ -759,14 +855,20 @@ async def callback_rotate_assignee_reminder(callback: types.CallbackQuery):
     rule_desc = format_rule_desc(task["recurrence_rule"])
     await callback.answer(f"👤 Ответственный: {new_who}")
 
-    text = (
-        f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n\n"
-        f"📌 **{task['text']}**\n"
-        f"👤 Ответственный: **{new_who}** (сменился: {old_who} ➡️ {new_who})\n"
-        f"🔁 Расписание: **{rule_desc}**"
-    )
+    lines = [
+        f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n",
+        f"📌 **{task['text']}**",
+    ]
+    if "description" in task.keys() and task["description"]:
+        lines.append(f"📝 {task['description']}")
+    lines.append(f"👤 Ответственный: **{new_who}** (сменился: {old_who} ➡️ {new_who})")
+    lines.append(f"🔁 Расписание: **{rule_desc}**")
+    text = "\n".join(lines)
     keyboard = make_reminder_keyboard(task_id)
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    except Exception:
+        await callback.message.edit_text(text, reply_markup=keyboard)
 
 
 # ОБРАБОТЧИК ДЛЯ УСТАРЕВШИХ КНОПОК
@@ -832,12 +934,15 @@ async def reminder_worker(bot: Bot):
 
                 assignee_tag = assignee if assignee else "Коллеги (не назначен)"
 
-                text = (
-                    f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n\n"
-                    f"📌 **{task_text}**\n"
-                    f"👤 Ответственный: **{assignee_tag}**\n"
-                    f"🔁 Расписание: **{rule_desc}**"
-                )
+                lines = [
+                    f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n",
+                    f"📌 **{task_text}**",
+                ]
+                if "description" in task.keys() and task["description"]:
+                    lines.append(f"📝 {task['description']}")
+                lines.append(f"👤 Ответственный: **{assignee_tag}**")
+                lines.append(f"🔁 Расписание: **{rule_desc}**")
+                text = "\n".join(lines)
 
                 keyboard = make_reminder_keyboard(task_id)
 
@@ -851,8 +956,16 @@ async def reminder_worker(bot: Bot):
                     db_advance_task_to_next_run(task_id)
                     logger.info("Напоминание по задаче #%d отправлено в чат %d (передвинуто на следующий цикл)", task_id, chat_id)
                 except Exception as send_err:
-                    logger.error("Ошибка отправки напоминания #%d в чат %d: %s", task_id, chat_id, send_err)
-                    db_advance_task_to_next_run(task_id)
+                    try:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=text,
+                            reply_markup=keyboard,
+                        )
+                        db_advance_task_to_next_run(task_id)
+                    except Exception as fallback_err:
+                        logger.error("Ошибка отправки напоминания #%d в чат %d: %s", task_id, chat_id, fallback_err)
+                        db_advance_task_to_next_run(task_id)
 
         except Exception as e:
             logger.error("Ошибка в reminder_worker: %s", e, exc_info=True)

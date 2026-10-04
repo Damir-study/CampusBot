@@ -83,15 +83,41 @@ class TestBotRotation(unittest.TestCase):
 
     def test_parse_friday_and_space_time(self):
         raw = "пылесосить каждую пятницу в 12 00 @alex"
-        text, who, rule, run = bot.parse_task_command_input(raw, self.now)
+        text, desc, who, rule, run = bot.parse_task_command_input(raw, self.now)
         self.assertEqual(text, "пылесосить")
+        self.assertIsNone(desc)
         self.assertEqual(who, "@alex")
         self.assertEqual(rule, "weekly:4:12:00")
         self.assertEqual(run.weekday(), 4)
         self.assertEqual(run.hour, 12)
 
-    def test_format_task_short_info(self):
-        task_id = bot.db_add_task(
+    def test_parse_task_with_pipe_description(self):
+        raw = "пылесосить каждую пятницу в 12 00 @alex | Взять пылесос в шкафу"
+        text, desc, who, rule, run = bot.parse_task_command_input(raw, self.now)
+        self.assertEqual(text, "пылесосить")
+        self.assertEqual(desc, "Взять пылесос в шкафу")
+        self.assertEqual(who, "@alex")
+        self.assertEqual(rule, "weekly:4:12:00")
+
+    def test_parse_task_with_multiline_description(self):
+        raw = "пылесосить каждую пятницу в 12 00 @alex\nВзять пылесос в шкафу\nПочистить фильтр"
+        text, desc, who, rule, run = bot.parse_task_command_input(raw, self.now)
+        self.assertEqual(text, "пылесосить")
+        self.assertEqual(desc, "Взять пылесос в шкафу\nПочистить фильтр")
+        self.assertEqual(who, "@alex")
+        self.assertEqual(rule, "weekly:4:12:00")
+
+    def test_parse_task_with_keyword_description(self):
+        raw = "пылесосить каждую пятницу в 12 00 @alex описание: Взять пылесос в шкафу"
+        text, desc, who, rule, run = bot.parse_task_command_input(raw, self.now)
+        self.assertEqual(text, "пылесосить")
+        self.assertEqual(desc, "Взять пылесос в шкафу")
+        self.assertEqual(who, "@alex")
+        self.assertEqual(rule, "weekly:4:12:00")
+
+    def test_format_task_short_info_with_and_without_description(self):
+        # Без описания
+        tid1 = bot.db_add_task(
             chat_id=111,
             text="Помыть полы",
             assignee="@masha",
@@ -100,11 +126,28 @@ class TestBotRotation(unittest.TestCase):
             remind_at=self.now,
             recurrence_rule="weekly:5:12:00"
         )
-        task = bot.db_get_task(task_id)
-        info = bot.format_task_short_info(task)
-        self.assertIn("Помыть полы", info)
-        self.assertIn("@masha", info)
-        self.assertIn("В следующий раз:", info)
+        task1 = bot.db_get_task(tid1)
+        info1 = bot.format_task_short_info(task1)
+        self.assertIn("Помыть полы", info1)
+        self.assertIn("@masha", info1)
+        self.assertNotIn("Описание:", info1)
+
+        # С описанием
+        tid2 = bot.db_add_task(
+            chat_id=111,
+            text="Помыть полы",
+            assignee="@masha",
+            creator_id=1,
+            creator_name="@alex",
+            remind_at=self.now,
+            recurrence_rule="weekly:5:12:00",
+            description="Использовать швабру из ванной"
+        )
+        task2 = bot.db_get_task(tid2)
+        info2 = bot.format_task_short_info(task2)
+        self.assertIn("Помыть полы", info2)
+        self.assertIn("Использовать швабру из ванной", info2)
+        self.assertIn("Описание:", info2)
 
     def test_advance_task_to_next_run(self):
         task_id = bot.db_add_task(
