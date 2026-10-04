@@ -290,6 +290,29 @@ def db_complete_task(task_id: int, completed_by: str) -> Tuple[bool, Optional[da
         return True, next_run
 
 
+def db_advance_task_to_next_run(task_id: int) -> Optional[datetime]:
+    """Передвигает время напоминания постоянной задачи на следующий цикл."""
+    task = db_get_task(task_id)
+    if not task:
+        return None
+
+    now = datetime.now(BOT_TZ)
+    next_run = calc_next_run(task["recurrence_rule"], now)
+    next_iso = next_run.isoformat()
+
+    with db_session() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE tasks
+            SET remind_at = ?, is_reminded = 0
+            WHERE id = ?
+            """,
+            (next_iso, task_id),
+        )
+        return next_run
+
+
 def db_get_pending_reminders(now_dt: datetime) -> list[sqlite3.Row]:
     now_iso = now_dt.isoformat()
     with db_session() as conn:
@@ -496,21 +519,10 @@ def format_task_short_info(task: sqlite3.Row) -> str:
     )
 
 
-def make_task_detail_keyboard(task_id: int) -> InlineKeyboardMarkup:
-    buttons = [
-        [
-            InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
-            InlineKeyboardButton(text="🔙 Назад к списку", callback_data="refresh_tasks"),
-        ],
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
 def make_reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
     buttons = [
         [
-            InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
-            InlineKeyboardButton(text="👤 Сменить на следующего", callback_data=f"rotate_rem:{task_id}"),
+            InlineKeyboardButton(text="👤 Сменить исполнителя", callback_data=f"rotate_rem:{task_id}"),
         ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -674,10 +686,7 @@ async def callback_view_task(callback: types.CallbackQuery):
 
     await callback.answer()
     text = format_task_short_info(task)
-    done_btn = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}")]]
-    )
-    await callback.message.answer(text, reply_markup=done_btn, parse_mode="Markdown")
+    await callback.message.answer(text, parse_mode="Markdown")
 
 
 # 2) УДАЛИТЬ ТАСКУ
@@ -729,31 +738,7 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
         f"👤 **Исполнитель:** {new_who}\n"
         f"⏰ **В следующий раз:** {format_dt(task['remind_at'])}"
     )
-    done_btn = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}")]]
-    )
-    await callback.message.answer(text, reply_markup=done_btn, parse_mode="Markdown")
-
-
-# СМЕНА В ПОДРОБНОМ ВИДЕ
-@dp.callback_query(F.data.startswith("rotate_detail:"))
-async def callback_rotate_assignee_detail(callback: types.CallbackQuery):
-    task_id = int(callback.data.split(":")[1])
-    success, old_who, new_who = db_rotate_task_assignee(task_id)
-
-    if not success:
-        await callback.answer(
-            "ℹ️ В группе пока только 1 участник.\n"
-            "Когда другие напишут в чат, они подключатся к очереди!",
-            show_alert=True,
-        )
-        return
-
-    await callback.answer(f"👤 Назначен {new_who}!")
-    task = db_get_task(task_id)
-    text = format_task_short_info(task)
-    keyboard = make_task_detail_keyboard(task_id)
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
+    await callback.message.answer(text, parse_mode="Markdown")
 
 
 # СМЕНА ПОД НАПОМИНАНИЕМ
@@ -778,42 +763,16 @@ async def callback_rotate_assignee_reminder(callback: types.CallbackQuery):
         f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n\n"
         f"📌 **{task['text']}**\n"
         f"👤 Ответственный: **{new_who}** (сменился: {old_who} ➡️ {new_who})\n"
-        f"🔁 Расписание: **{rule_desc}**\n\n"
-        f"_Пожалуйста, отметьте выполнение после завершения:_"
+        f"🔁 Расписание: **{rule_desc}**"
     )
     keyboard = make_reminder_keyboard(task_id)
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
-# ОТМЕТИТЬ ВЫПОЛНЕННОЙ
+# ОБРАБОТЧИК ДЛЯ УСТАРЕВШИХ КНОПОК
 @dp.callback_query(F.data.startswith("done:"))
 async def callback_done(callback: types.CallbackQuery):
-    task_id = int(callback.data.split(":")[1])
-    task = db_get_task(task_id)
-
-    if not task:
-        await callback.answer("Задача не найдена!", show_alert=True)
-        return
-
-    user_name = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.full_name
-    success, next_run = db_complete_task(task_id, user_name)
-
-    if not success:
-        await callback.answer("Не удалось обновить задачу.")
-        return
-
-    await callback.answer("✅ Задача выполнена!")
-    next_time_str = format_dt(next_run.isoformat()) if next_run else "—"
-    await callback.message.edit_text(
-        f"✅ **Задача #{task_id} выполнена!**\n"
-        f"📌 *{task['text']}*\n"
-        f"Выполнил: **{user_name}**\n\n"
-        f"🔄 *Следующее повторение: {next_time_str}*",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="🔙 К списку задач", callback_data="refresh_tasks")]]
-        ),
-        parse_mode="Markdown",
-    )
+    await callback.answer("Кнопка 'Выполнено' больше не используется.", show_alert=True)
 
 
 # КНОПКА "ОБНОВИТЬ СПИСОК"
@@ -877,8 +836,7 @@ async def reminder_worker(bot: Bot):
                     f"🔔 **НАПОМИНАНИЕ ПО ПОСТОЯННОЙ ЗАДАЧЕ #{task_id}!**\n\n"
                     f"📌 **{task_text}**\n"
                     f"👤 Ответственный: **{assignee_tag}**\n"
-                    f"🔁 Расписание: **{rule_desc}**\n\n"
-                    f"_Пожалуйста, отметьте выполнение после завершения:_"
+                    f"🔁 Расписание: **{rule_desc}**"
                 )
 
                 keyboard = make_reminder_keyboard(task_id)
@@ -890,11 +848,11 @@ async def reminder_worker(bot: Bot):
                         reply_markup=keyboard,
                         parse_mode="Markdown",
                     )
-                    db_mark_reminded(task_id)
-                    logger.info("Напоминание по задаче #%d отправлено в чат %d", task_id, chat_id)
+                    db_advance_task_to_next_run(task_id)
+                    logger.info("Напоминание по задаче #%d отправлено в чат %d (передвинуто на следующий цикл)", task_id, chat_id)
                 except Exception as send_err:
                     logger.error("Ошибка отправки напоминания #%d в чат %d: %s", task_id, chat_id, send_err)
-                    db_mark_reminded(task_id)
+                    db_advance_task_to_next_run(task_id)
 
         except Exception as e:
             logger.error("Ошибка в reminder_worker: %s", e, exc_info=True)

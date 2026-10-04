@@ -106,5 +106,29 @@ class TestBotRotation(unittest.TestCase):
         self.assertIn("@masha", info)
         self.assertIn("В следующий раз:", info)
 
+    def test_advance_task_to_next_run(self):
+        task_id = bot.db_add_task(
+            chat_id=222,
+            text="Вынести мусор",
+            assignee="@ivan",
+            creator_id=1,
+            creator_name="@alex",
+            remind_at=self.now,
+            recurrence_rule="weekly:4:12:00"
+        )
+        next_run = bot.db_advance_task_to_next_run(task_id)
+        self.assertIsNotNone(next_run)
+        updated_task = bot.db_get_task(task_id)
+        self.assertEqual(updated_task["remind_at"], next_run.isoformat())
+        self.assertEqual(updated_task["is_reminded"], 0)
+
+    def test_reminder_keyboard_has_no_done_button(self):
+        kb = bot.make_reminder_keyboard(123)
+        all_texts = [btn.text for row in kb.inline_keyboard for btn in row]
+        all_callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertNotIn("✅ Выполнено", all_texts)
+        self.assertFalse(any(c.startswith("done:") for c in all_callbacks))
+        self.assertTrue(any(c.startswith("rotate_rem:") for c in all_callbacks))
+
 if __name__ == "__main__":
     unittest.main()
