@@ -201,5 +201,179 @@ class TestBotRotation(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@newbie", members)
         self.assertIn("@guest", members)
 
+    def test_parse_group_task_command_input(self):
+        raw = (
+            "Генеральная уборка каждую субботу в 11:00 | Убраться тщательно\n"
+            "1. Помыть кухню @alex\n"
+            "2. Пропылесосить коридор @ivan\n"
+            "3. Вымыть ванную @masha\n"
+        )
+        title, rule, first_run, subtasks, desc = bot.parse_group_task_command_input(raw, self.now)
+        self.assertEqual(title, "Генеральная уборка")
+        self.assertEqual(desc, "Убраться тщательно")
+        self.assertEqual(rule, "weekly:5:11:00")
+        self.assertEqual(len(subtasks), 3)
+        self.assertEqual(subtasks[0], {"text": "Помыть кухню", "assignee": "@alex"})
+        self.assertEqual(subtasks[1], {"text": "Пропылесосить коридор", "assignee": "@ivan"})
+        self.assertEqual(subtasks[2], {"text": "Вымыть ванную", "assignee": "@masha"})
+
+    def test_parse_group_task_semicolon_format(self):
+        raw = "Дежурство каждый понедельник в 10:00; 1. Полить цветы @alex; 2. Вынести мусор @masha"
+        title, rule, first_run, subtasks, desc = bot.parse_group_task_command_input(raw, self.now)
+        self.assertEqual(title, "Дежурство")
+        self.assertEqual(rule, "weekly:0:10:00")
+        self.assertEqual(len(subtasks), 2)
+        self.assertEqual(subtasks[0]["assignee"], "@alex")
+        self.assertEqual(subtasks[1]["assignee"], "@masha")
+
+    def test_add_and_rotate_group_task(self):
+        chat_id = 12345
+        subtasks_data = [
+            {"text": "Помыть кухню", "assignee": "@alex"},
+            {"text": "Пропылесосить", "assignee": "@ivan"},
+            {"text": "Вымыть ванную", "assignee": "@masha"},
+        ]
+        task_id = bot.db_add_group_task(
+            chat_id=chat_id,
+            text="Большая уборка",
+            subtasks=subtasks_data,
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="weekly:5:11:00",
+            description="Качественно!",
+        )
+
+        # Проверка создания
+        task = bot.db_get_task(task_id)
+        self.assertIsNotNone(task)
+        self.assertEqual(task["is_group"], 1)
+        self.assertEqual(task["assignee"], "Групповая")
+        self.assertEqual(task["description"], "Качественно!")
+
+        # Проверка подзадач
+        subs = bot.db_get_subtasks(task_id)
+        self.assertEqual(len(subs), 3)
+        self.assertEqual(subs[0]["assignee"], "@alex")
+        self.assertEqual(subs[1]["assignee"], "@ivan")
+        self.assertEqual(subs[2]["assignee"], "@masha")
+
+        # Проверка авторегистрации участников
+        members = bot.db_get_chat_members(chat_id)
+        self.assertIn("@alex", members)
+        self.assertIn("@ivan", members)
+        self.assertIn("@masha", members)
+
+        # 1-я ротация: сдвиг по кругу на 1 шаг
+        # 0: @masha, 1: @alex, 2: @ivan
+        ok, old_subs, new_subs = bot.db_rotate_group_task(task_id)
+        self.assertTrue(ok)
+        self.assertEqual(new_subs[0]["assignee"], "@masha")
+        self.assertEqual(new_subs[1]["assignee"], "@alex")
+        self.assertEqual(new_subs[2]["assignee"], "@ivan")
+
+        # 2-я ротация:
+        # 0: @ivan, 1: @masha, 2: @alex
+        ok, old_subs, new_subs = bot.db_rotate_group_task(task_id)
+        self.assertTrue(ok)
+        self.assertEqual(new_subs[0]["assignee"], "@ivan")
+        self.assertEqual(new_subs[1]["assignee"], "@masha")
+        self.assertEqual(new_subs[2]["assignee"], "@alex")
+
+        # 3-я ротация: возврат в исходное состояние (полный цикл)
+        # 0: @alex, 1: @ivan, 2: @masha
+        ok, old_subs, new_subs = bot.db_rotate_group_task(task_id)
+        self.assertTrue(ok)
+        self.assertEqual(new_subs[0]["assignee"], "@alex")
+        self.assertEqual(new_subs[1]["assignee"], "@ivan")
+        self.assertEqual(new_subs[2]["assignee"], "@masha")
+
+    def test_group_task_cannot_rotate_single_or_same_assignee(self):
+        chat_id = 54321
+        # Только 1 подзадача
+        task_id1 = bot.db_add_group_task(
+            chat_id=chat_id,
+            text="Одиночная",
+            subtasks=[{"text": "Дело", "assignee": "@alex"}],
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="daily:12:00",
+        )
+        ok1, _, _ = bot.db_rotate_group_task(task_id1)
+        self.assertFalse(ok1)
+
+        # 2 подзадачи с одинаковым исполнителем
+        task_id2 = bot.db_add_group_task(
+            chat_id=chat_id,
+            text="Одинаковые",
+            subtasks=[
+                {"text": "Дело 1", "assignee": "@alex"},
+                {"text": "Дело 2", "assignee": "@alex"},
+            ],
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="daily:12:00",
+        )
+        ok2, _, _ = bot.db_rotate_group_task(task_id2)
+        self.assertFalse(ok2)
+
+    def test_group_task_cascade_delete(self):
+        chat_id = 9999
+        task_id = bot.db_add_group_task(
+            chat_id=chat_id,
+            text="Удаляемая",
+            subtasks=[
+                {"text": "Дело 1", "assignee": "@alex"},
+                {"text": "Дело 2", "assignee": "@ivan"},
+            ],
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="daily:12:00",
+        )
+        self.assertEqual(len(bot.db_get_subtasks(task_id)), 2)
+
+        bot.db_delete_task(task_id)
+        self.assertIsNone(bot.db_get_task(task_id))
+        self.assertEqual(len(bot.db_get_subtasks(task_id)), 0)
+
+    def test_format_group_task_short_info_and_keyboards(self):
+        chat_id = 8888
+        task_id = bot.db_add_group_task(
+            chat_id=chat_id,
+            text="Генеральная уборка",
+            subtasks=[
+                {"text": "Помыть кухню", "assignee": "@alex"},
+                {"text": "Пропылесосить", "assignee": "@ivan"},
+            ],
+            creator_id=1,
+            creator_name="@boss",
+            remind_at=self.now,
+            recurrence_rule="weekly:5:11:00",
+            description="Чистящее средство в тумбе",
+        )
+        task = bot.db_get_task(task_id)
+        info = bot.format_task_short_info(task)
+        self.assertIn("Групповая задача", info)
+        self.assertIn("Генеральная уборка", info)
+        self.assertIn("Чистящее средство в тумбе", info)
+        self.assertIn("Помыть кухню — **@alex**", info)
+        self.assertIn("Пропылесосить — **@ivan**", info)
+
+        # Клавиатура /tasks должна иметь префикс 👥
+        all_tasks = bot.db_get_all_tasks(chat_id)
+        kb = bot.make_tasks_keyboard(all_tasks)
+        row = kb.inline_keyboard[0]
+        self.assertTrue(row[0].text.startswith("👥 "))
+        self.assertIn("Генеральная уборка", row[0].text)
+
+        # Клавиатура напоминания для групповой задачи
+        rem_kb = bot.make_reminder_keyboard(task_id, is_group=True)
+        btn_text = rem_kb.inline_keyboard[0][0].text
+        self.assertEqual(btn_text, "👤 Сдвинуть исполнителей")
+
+
 if __name__ == "__main__":
     unittest.main()
