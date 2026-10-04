@@ -168,13 +168,16 @@ def db_rotate_task_assignee(task_id: int) -> Tuple[bool, Optional[str], Optional
     chat_id = task["chat_id"]
     members = db_get_chat_members(chat_id)
 
-    # Если в списке еще нет участников, но у задачи есть ответственный — добавляем его
-    if not members and task["assignee"]:
+    # Если у задачи есть ответственный, но его еще нет в списке участников
+    if task["assignee"] and task["assignee"] not in members:
         db_register_member(chat_id, task["assignee"])
-        members = [task["assignee"]]
+        members = db_get_chat_members(chat_id)
 
     if not members:
         return False, None, None
+
+    if len(members) == 1 and task["assignee"] == members[0]:
+        return False, task["assignee"], members[0]
 
     curr = task["assignee"]
     if curr in members:
@@ -199,9 +202,11 @@ def db_add_task(
     now_iso = datetime.now(BOT_TZ).isoformat()
     remind_iso = remind_at.isoformat()
 
-    # Регистрируем ответственного в базу ротации, если он задан
-    if assignee:
+    # Регистрируем ответственного и автора (если не бот)
+    if assignee and not assignee.lower().endswith("bot"):
         db_register_member(chat_id, assignee)
+    if creator_name and not creator_name.lower().endswith("bot"):
+        db_register_member(chat_id, creator_name)
 
     with db_session() as conn:
         cur = conn.cursor()
@@ -538,12 +543,11 @@ async def cmd_start(message: types.Message):
         "📌 **Основные команды:**\n"
         "• `/tasks` — список всех задач с 3 кнопками управления\n"
         "• `/task <текст> <периодичность> [@ответственный]` — создать постоянную задачу\n"
-        "• `/members @alex @ivan @masha` — настроить порядок ротации троих участников\n"
         "• `/help` — примеры и справка\n\n"
         "В списке `/tasks` для каждой задачи:\n"
         "1️⃣ **📖** — раскрыть задачу полностью\n"
         "2️⃣ **🗑** — удалить задачу\n"
-        "3️⃣ **👤** — **переключить на следующего человека по кругу в 1 клик!**"
+        "3️⃣ **👤** — **переключить на следующего участника группы по кругу!**"
     )
     await message.answer(greeting, parse_mode="Markdown")
 
@@ -556,60 +560,16 @@ async def cmd_help(message: types.Message):
         "• `/task Пропылесосить каждую пятницу в 12:00 @alex`\n"
         "• `/task Вынести мусор каждый понедельник в 09:30 @ivan`\n"
         "• `/task Полить цветы каждую среду в 18:00 @masha`\n\n"
-        "2️⃣ **Циклическая ротация участников:**\n"
-        "Задайте троих участников командой:\n"
-        "`/members @alex @ivan @masha`\n\n"
-        "После этого при каждом нажатии на кнопку **`👤`** (в `/tasks` или под напоминанием) "
-        "ответственный **автоматически меняется на следующего по кругу**!\n\n"
+        "2️⃣ **Автоматическая смена ответственного:**\n"
+        "Бот сам запоминает всех реальных участников группы (кроме ботов).\n"
+        "При каждом нажатии на кнопку **`👤`** (в `/tasks` или под напоминанием) "
+        "ответственный **автоматически переключается на следующего человека по кругу**!\n\n"
         "3️⃣ **Управление (`/tasks`):**\n"
         "• `📖` — открыть задачу со всеми подробностями\n"
         "• `🗑` — удалить задачу\n"
         "• `👤` — переключить на следующего человека"
     )
     await message.answer(help_text, parse_mode="Markdown")
-
-
-@dp.message(Command("members", "team"))
-async def cmd_members(message: types.Message, command: CommandObject):
-    """Настройка или просмотр списка участников для ротации."""
-    args = command.args
-    chat_id = message.chat.id
-
-    if args:
-        # Извлекаем всех указанных пользователей
-        found = re.findall(r'@?[a-zA-Z0-9_]{3,32}', args)
-        if not found:
-            await message.reply("❗ Укажите юзернеймы участников. Пример: `/members @alex @ivan @masha`", parse_mode="Markdown")
-            return
-
-        db_set_chat_members(chat_id, found)
-        members_str = "\n".join([f"{i + 1}. {m if m.startswith('@') else '@' + m}" for i, m in enumerate(found)])
-        await message.answer(
-            f"👥 **Участники для круговой ротации успешно настроены!**\n\n"
-            f"{members_str}\n\n"
-            f"💡 *Теперь кнопка 👤 у задач будет циклически переключать ответственного в этом порядке.*",
-            parse_mode="Markdown",
-        )
-        return
-
-    # Если без аргументов — показываем текущих
-    members = db_get_chat_members(chat_id)
-    if not members:
-        await message.answer(
-            "ℹ️ Список участников группы пока пуст.\n"
-            "Задайте порядок ротации командой:\n"
-            "`/members @alex @ivan @masha`",
-            parse_mode="Markdown",
-        )
-        return
-
-    members_str = "\n".join([f"{i + 1}. {m}" for i, m in enumerate(members)])
-    await message.answer(
-        f"👥 **Текущий порядок ротации участников ({len(members)}):**\n\n"
-        f"{members_str}\n\n"
-        f"Для изменения порядка напишите: `/members @alex @ivan @masha`",
-        parse_mode="Markdown",
-    )
 
 
 @dp.message(Command("task"))
@@ -787,8 +747,8 @@ async def callback_rotate_assignee_list(callback: types.CallbackQuery):
 
     if not success:
         await callback.answer(
-            "❗ Участники группы не настроены.\n"
-            "Задайте их командой: /members @alex @ivan @masha",
+            "ℹ️ В группе пока обнаружен только 1 участник.\n"
+            "Когда другие участники напишут в чат, они подключатся к кругу ротации!",
             show_alert=True,
         )
         return
@@ -826,8 +786,8 @@ async def callback_rotate_assignee_detail(callback: types.CallbackQuery):
 
     if not success:
         await callback.answer(
-            "❗ Участники группы не настроены.\n"
-            "Задайте их командой: /members @alex @ivan @masha",
+            "ℹ️ В группе пока только 1 участник.\n"
+            "Когда другие напишут в чат, они подключатся к очереди!",
             show_alert=True,
         )
         return
@@ -860,8 +820,8 @@ async def callback_rotate_assignee_reminder(callback: types.CallbackQuery):
 
     if not success:
         await callback.answer(
-            "❗ Участники не настроены.\n"
-            "Задайте их: /members @alex @ivan @masha",
+            "ℹ️ В группе пока только 1 участник.\n"
+            "Когда другие напишут в чат, они подключатся к очереди!",
             show_alert=True,
         )
         return
@@ -957,7 +917,6 @@ async def setup_bot_commands(bot: Bot):
     commands = [
         BotCommand(command="tasks", description="Список задач (с 3 кнопками управления)"),
         BotCommand(command="task", description="Создать постоянную задачу: /task <текст>"),
-        BotCommand(command="members", description="Настроить порядок троих участников: /members"),
         BotCommand(command="help", description="Справка по использованию"),
     ]
     try:

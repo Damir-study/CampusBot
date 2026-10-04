@@ -18,12 +18,13 @@ class TestBotRotation(unittest.TestCase):
 
     def test_member_rotation_in_circle(self):
         chat_id = 777
-        members = ["@alex", "@ivan", "@masha"]
-        bot.db_set_chat_members(chat_id, members)
+        bot.db_register_member(chat_id, "@alex")
+        bot.db_register_member(chat_id, "@ivan")
+        bot.db_register_member(chat_id, "@masha")
 
         # Confirm members saved in order
         saved = bot.db_get_chat_members(chat_id)
-        self.assertEqual(saved, members)
+        self.assertEqual(saved, ["@alex", "@ivan", "@masha"])
 
         # Add task with @alex
         task_id = bot.db_add_task(
@@ -31,7 +32,7 @@ class TestBotRotation(unittest.TestCase):
             text="Пылесосить",
             assignee="@alex",
             creator_id=1,
-            creator_name="@boss",
+            creator_name="@alex",
             remind_at=self.now + timedelta(days=5),
             recurrence_rule="weekly:4:12:00"
         )
