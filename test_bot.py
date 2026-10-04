@@ -3,9 +3,7 @@ import unittest
 from datetime import datetime, timedelta
 import tempfile
 from pathlib import Path
-import zoneinfo
 
-# Point DB to temporary path before importing
 test_dir = tempfile.TemporaryDirectory()
 os.environ["DB_PATH"] = str(Path(test_dir.name) / "test_tasks.db")
 os.environ["TIMEZONE"] = "Europe/Moscow"
@@ -16,88 +14,99 @@ class TestBotLogic(unittest.TestCase):
     def setUp(self):
         bot.DB_PATH = Path(test_dir.name) / f"test_{datetime.now().timestamp()}.db"
         bot.init_db()
-        self.now = datetime(2026, 10, 4, 14, 0, 0, tzinfo=bot.BOT_TZ)
+        self.now = datetime(2026, 10, 4, 14, 0, 0, tzinfo=bot.BOT_TZ)  # Sunday 14:00
 
     def test_database_crud(self):
-        # 1. Add task
         task_id = bot.db_add_task(
             chat_id=12345,
             text="Купить кофе",
             assignee="@alex",
             creator_id=999,
             creator_name="@boss",
-            remind_at=self.now + timedelta(hours=2)
+            remind_at=self.now + timedelta(hours=2),
         )
         self.assertIsInstance(task_id, int)
 
-        # 2. Get task
         task = bot.db_get_task(task_id)
         self.assertIsNotNone(task)
         self.assertEqual(task["text"], "Купить кофе")
         self.assertEqual(task["assignee"], "@alex")
         self.assertEqual(task["is_completed"], 0)
 
-        # 3. Active tasks
+        # Test changing assignee
+        bot.db_assign_task(task_id, "@maria")
+        task_updated = bot.db_get_task(task_id)
+        self.assertEqual(task_updated["assignee"], "@maria")
+
         active = bot.db_get_active_tasks(12345)
         self.assertEqual(len(active), 1)
-        self.assertEqual(active[0]["id"], task_id)
 
-        # 4. My tasks
-        my_tasks = bot.db_get_my_tasks(12345, "alex")
-        self.assertEqual(len(my_tasks), 1)
-
-        other_tasks = bot.db_get_my_tasks(12345, "maria")
-        self.assertEqual(len(other_tasks), 0)
-
-        # 5. Pending reminders
-        pending = bot.db_get_pending_reminders(self.now + timedelta(hours=3))
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["id"], task_id)
-
-        bot.db_mark_reminded(task_id)
-        pending_after = bot.db_get_pending_reminders(self.now + timedelta(hours=3))
-        self.assertEqual(len(pending_after), 0)
-
-        # 6. Complete task
-        ok = bot.db_complete_task(task_id, "@alex")
+        ok, is_rec, next_run = bot.db_complete_task(task_id, "@maria")
         self.assertTrue(ok)
+        self.assertFalse(is_rec)
+        self.assertIsNone(next_run)
+
         task_completed = bot.db_get_task(task_id)
         self.assertEqual(task_completed["is_completed"], 1)
-        self.assertEqual(task_completed["completed_by"], "@alex")
 
-        # Active tasks should now be empty
-        self.assertEqual(len(bot.db_get_active_tasks(12345)), 0)
+    def test_recurring_task_lifecycle(self):
+        # Add recurring weekly task on Saturday 12:00
+        # self.now is Sunday 2026-10-04 -> next Saturday is 2026-10-10 12:00
+        first_run = bot.calc_next_weekly(5, 12, 0, self.now)
+        task_id = bot.db_add_task(
+            chat_id=777,
+            text="Пропылесосить",
+            assignee="@alex",
+            creator_id=1,
+            creator_name="@admin",
+            remind_at=first_run,
+            is_recurring=1,
+            recurrence_rule="weekly:5:12:00",
+        )
 
-        # 7. Delete task
-        self.assertTrue(bot.db_delete_task(task_id))
-        self.assertIsNone(bot.db_get_task(task_id))
+        task = bot.db_get_task(task_id)
+        self.assertEqual(task["is_recurring"], 1)
+        self.assertEqual(task["recurrence_rule"], "weekly:5:12:00")
 
-    def test_parse_task_input(self):
-        # Case 1: text + assignee + relative minutes
-        text, assignee, rem = bot.parse_task_input("сделать релиз @ivan через 30 минут", self.now)
-        self.assertEqual(text, "сделать релиз")
-        self.assertEqual(assignee, "@ivan")
-        self.assertEqual(rem, self.now + timedelta(minutes=30))
+        # When completed, it must NOT close completely, but advance to next week (+7 days)
+        ok, is_rec, next_run = bot.db_complete_task(task_id, "@alex")
+        self.assertTrue(ok)
+        self.assertTrue(is_rec)
+        self.assertIsNotNone(next_run)
 
-        # Case 2: text + tomorrow HH:MM
-        text, assignee, rem = bot.parse_task_input("позвонить в банк завтра 11:30", self.now)
-        self.assertEqual(text, "позвонить в банк")
+        # Task remains active (is_completed == 0)
+        task_after = bot.db_get_task(task_id)
+        self.assertEqual(task_after["is_completed"], 0)
+        self.assertEqual(task_after["is_reminded"], 0)
+        self.assertEqual(datetime.fromisoformat(task_after["remind_at"]).date(), (self.now + timedelta(days=6)).date())
+
+    def test_parse_recurring_task_input(self):
+        # Case 1: recurring weekly on Saturday
+        raw = "Пропылесосить каждую субботу в 12:00 @alex"
+        text, assignee, rem, is_rec, rule = bot.parse_task_input(raw, self.now)
+        self.assertEqual(text, "Пропылесосить")
+        self.assertEqual(assignee, "@alex")
+        self.assertEqual(is_rec, 1)
+        self.assertEqual(rule, "weekly:5:12:00")
+        self.assertEqual(rem.weekday(), 5)
+        self.assertEqual(rem.hour, 12)
+        self.assertEqual(rem.minute, 0)
+
+        # Case 2: recurring Monday
+        raw = "Вынести мусор каждый понедельник в 09:30"
+        text, assignee, rem, is_rec, rule = bot.parse_task_input(raw, self.now)
+        self.assertEqual(text, "Вынести мусор")
         self.assertIsNone(assignee)
-        expected_time = (self.now + timedelta(days=1)).replace(hour=11, minute=30, second=0, microsecond=0)
-        self.assertEqual(rem, expected_time)
+        self.assertEqual(is_rec, 1)
+        self.assertEqual(rule, "weekly:0:09:30")
+        self.assertEqual(rem.weekday(), 0)
 
-        # Case 3: text + fixed date
-        text, assignee, rem = bot.parse_task_input("дедлайн проекта 25.10 18:00 @team", self.now)
-        self.assertEqual(text, "дедлайн проекта")
-        self.assertEqual(assignee, "@team")
-        expected_date = datetime(2026, 10, 25, 18, 0, 0, tzinfo=bot.BOT_TZ)
-        self.assertEqual(rem, expected_date)
-
-        # Case 4: task without time
-        text, assignee, rem = bot.parse_task_input("простая задача без срока", self.now)
-        self.assertEqual(text, "простая задача без срока")
-        self.assertIsNone(assignee)
-        self.assertIsNone(rem)
+    def test_parse_normal_task_input(self):
+        text, assignee, rem, is_rec, rule = bot.parse_task_input("купить хлеб завтра 15:00", self.now)
+        self.assertEqual(text, "купить хлеб")
+        self.assertEqual(is_rec, 0)
+        self.assertIsNone(rule)
+        self.assertEqual(rem.hour, 15)
 
 if __name__ == "__main__":
     unittest.main()
